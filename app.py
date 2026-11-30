@@ -8,6 +8,7 @@ import csv
 import io
 import json
 import random
+import time
 import uuid
 import zipfile
 
@@ -53,6 +54,18 @@ FEEDBACK_FIELDS = [
 ]
 
 IMAGE_SIZE = (224, 224)
+
+
+# ==========================================
+# HILFSFUNKTIONEN (Session)
+# ==========================================
+
+def clear_prediction_cache():
+
+    for key in list(st.session_state.keys()):
+
+        if key.endswith("_scores"):
+            st.session_state.pop(key, None)
 
 
 # ==========================================
@@ -254,26 +267,55 @@ def load_model(path_string):
     )
 
 
+def last_dense_index(model):
+
+    for index in range(len(model.layers) - 1, -1, -1):
+
+        if isinstance(model.layers[index], tf.keras.layers.Dense):
+            return index
+
+    return len(model.layers) - 1
+
+
 @st.cache_resource
 def get_embedder(path_string):
 
-    # Netz ohne die letzte Softmax-Schicht -> Merkmalsvektoren
     model = load_model(path_string)
 
-    layer_index = len(model.layers) - 1
+    cut = max(last_dense_index(model), 1)
 
-    while layer_index > 0 and not isinstance(
-        model.layers[layer_index],
-        tf.keras.layers.Dense
-    ):
-        layer_index -= 1
+    # Weg 1: Schichten als neues Sequential nachbauen
+    try:
 
-    feature_layer = model.layers[max(layer_index - 1, 0)]
+        embedder = tf.keras.Sequential(model.layers[:cut])
 
-    return tf.keras.Model(
-        model.inputs,
-        feature_layer.output
-    )
+        embedder.build((None, IMAGE_SIZE[0], IMAGE_SIZE[1], 3))
+
+        embedder.predict(
+            np.zeros((1, 224, 224, 3), dtype=np.float32),
+            verbose=0
+        )
+
+        return "deep", embedder
+
+    except Exception:
+        pass
+
+    # Weg 2: Graph-Verkabelung
+    try:
+
+        embedder = tf.keras.Model(
+            model.inputs,
+            model.layers[cut - 1].output
+        )
+
+        return "deep", embedder
+
+    except Exception:
+        pass
+
+    # Weg 3: Pixel-Deskriptor
+    return "pixel", None
 
 
 # ==========================================
@@ -437,7 +479,7 @@ def store_feedback(image, predicted, correct, confidence, source):
 
     append_feedback({
         "id": feedback_id,
-        "timestamp": str(int(__import__("time").time())),
+        "timestamp": str(int(time.time())),
         "image_file": filename,
         "predicted": predicted,
         "correct": correct,
@@ -481,7 +523,39 @@ def predict_scores(image, model, labels, base_count):
     return scores
 
 
-def embed_image(image, embedder):
+def pixel_descriptor(image):
+
+    small = image.convert("RGB").resize((32, 32), Image.BILINEAR)
+
+    array = np.asarray(small, dtype=np.float32) / 255.0
+
+    parts = [array.mean(axis=2).flatten()]
+
+    for channel in range(3):
+
+        histogram, _ = np.histogram(
+            array[:, :, channel],
+            bins=8,
+            range=(0.0, 1.0)
+        )
+
+        histogram = histogram.astype(np.float32)
+        total = float(histogram.sum())
+
+        parts.append(histogram / total if total else histogram)
+
+    vector = np.concatenate(parts)
+    vector = vector - vector.mean()
+
+    norm = float(np.linalg.norm(vector))
+
+    return vector / norm if norm else vector
+
+
+def embed_image(image, embedder_kind, embedder):
+
+    if embedder_kind != "deep" or embedder is None:
+        return pixel_descriptor(image)
 
     vector = embedder.predict(preprocess(image), verbose=0)[0]
 
@@ -489,20 +563,20 @@ def embed_image(image, embedder):
 
     norm = float(np.linalg.norm(vector))
 
-    if norm > 0:
-        vector = vector / norm
-
-    return vector
+    return vector / norm if norm else vector
 
 
 # ==========================================
 # KORREKTUR-ERINNERUNG
 # ==========================================
 
-def lookup_correction(image, embedder, feedback, threshold):
+def lookup_correction(image, embedder_kind, embedder, feedback, threshold):
 
     if not feedback:
         return None
+
+    if embedder_kind != "deep":
+        threshold = max(0.60, threshold - 0.12)
 
     # Stufe 1: gleiches oder fast gleiches Bild
     current_hash = image_dhash(image)
@@ -527,7 +601,7 @@ def lookup_correction(image, embedder, feedback, threshold):
         }
 
     # Stufe 2: ähnliche Bilder über Merkmalsvektoren
-    query = embed_image(image, embedder)
+    query = embed_image(image, embedder_kind, embedder)
 
     scored = []
 
@@ -540,7 +614,9 @@ def lookup_correction(image, embedder, feedback, threshold):
         except Exception:
             continue
 
-        similarity = float(np.dot(query, embed_image(other, embedder)))
+        similarity = float(
+            np.dot(query, embed_image(other, embedder_kind, embedder))
+        )
 
         scored.append((similarity, row))
 
@@ -636,29 +712,47 @@ def finetune(all_labels, feedback, epochs=14):
 
     labels = list(all_labels)
 
-    base_model = load_model(str(MODEL_PATH))
+    base_model = tf.keras.models.load_model(str(MODEL_PATH), compile=False)
 
-    layer_index = len(base_model.layers) - 1
+    dense_index = last_dense_index(base_model)
 
-    while layer_index > 0 and not isinstance(
-        base_model.layers[layer_index],
-        tf.keras.layers.Dense
-    ):
-        layer_index -= 1
+    model = None
+    frozen_count = 0
 
-    feature_output = base_model.layers[max(layer_index - 1, 0)].output
+    # Kopf direkt im Sequential austauschen
+    try:
 
-    for layer in base_model.layers:
+        if isinstance(base_model, tf.keras.Sequential):
+
+            while len(base_model.layers) > dense_index:
+                base_model.pop()
+
+            base_model.add(tf.keras.layers.Dense(256, activation="relu"))
+            base_model.add(tf.keras.layers.Dropout(0.35))
+            base_model.add(
+                tf.keras.layers.Dense(len(labels), activation="softmax")
+            )
+
+            model = base_model
+            frozen_count = dense_index
+
+    except Exception:
+        model = None
+
+    # Sonst klassisch über den Graphen
+    if model is None:
+
+        feature_output = base_model.layers[max(dense_index - 1, 0)].output
+
+        x = tf.keras.layers.Dense(256, activation="relu")(feature_output)
+        x = tf.keras.layers.Dropout(0.35)(x)
+        output = tf.keras.layers.Dense(len(labels), activation="softmax")(x)
+
+        model = tf.keras.Model(base_model.inputs, output)
+        frozen_count = len(base_model.layers)
+
+    for layer in model.layers[:frozen_count]:
         layer.trainable = False
-
-    x = tf.keras.layers.Dense(256, activation="relu")(feature_output)
-    x = tf.keras.layers.Dropout(0.35)(x)
-    output = tf.keras.layers.Dense(
-        len(labels),
-        activation="softmax"
-    )(x)
-
-    model = tf.keras.Model(base_model.inputs, output)
 
     model.compile(
         optimizer=tf.keras.optimizers.Adam(1e-3),
@@ -709,12 +803,12 @@ def finetune(all_labels, feedback, epochs=14):
 
         unfrozen = 0
 
-        for layer in reversed(base_model.layers):
+        for layer in reversed(model.layers[:frozen_count]):
 
             if unfrozen >= 12:
                 break
 
-            if layer.__class__.__name__ in ("BatchNormalization",):
+            if layer.__class__.__name__ == "BatchNormalization":
                 continue
 
             layer.trainable = True
@@ -743,7 +837,7 @@ def finetune(all_labels, feedback, epochs=14):
         "samples": len(feedback),
         "augmented": len(x_train),
         "classes": len(labels),
-        "timestamp": int(__import__("time").time()),
+        "timestamp": int(time.time()),
     }))
 
     st.cache_resource.clear()
@@ -819,6 +913,20 @@ with left:
         </p>
     </div>
     """)
+
+    if feedback_count > 0:
+
+        st.session_state["learn_threshold"] = st.slider(
+            "Empfindlichkeit der Erinnerung",
+            min_value=0.70,
+            max_value=0.99,
+            value=st.session_state.get("learn_threshold", 0.88),
+            step=0.01,
+            help=(
+                "Niedrig = mehr ähnliche Bilder werden übernommen, "
+                "höher = nur sehr ähnliche Bilder."
+            )
+        )
 
 
 # ==========================================
@@ -914,7 +1022,12 @@ with right:
             model_label = labels[model_index]
             model_confidence = float(scores[model_index]) * 100
 
-            embedder = get_embedder(str(active_model_path()))
+            try:
+                embedder_kind, embedder = get_embedder(
+                    str(active_model_path())
+                )
+            except Exception:
+                embedder_kind, embedder = "pixel", None
 
             feedback_rows = load_feedback()
 
@@ -922,6 +1035,7 @@ with right:
 
             correction = lookup_correction(
                 image,
+                embedder_kind,
                 embedder,
                 feedback_rows,
                 threshold
@@ -1088,7 +1202,7 @@ with right:
                                 "korrigiert"
                             )
 
-                            st.session_state.pop(scores_key, None)
+                            clear_prediction_cache()
 
                             st.session_state[saved_key] = target_label
                             st.rerun()
@@ -1232,18 +1346,6 @@ else:
         ):
             st.write(f"{label} — {count}")
 
-    st.session_state["learn_threshold"] = st.slider(
-        "Empfindlichkeit der Erinnerung",
-        min_value=0.70,
-        max_value=0.99,
-        value=st.session_state.get("learn_threshold", 0.88),
-        step=0.01,
-        help=(
-            "Niedrig = mehr ähnliche Bilder werden übernommen, "
-            "höher = nur sehr ähnliche Bilder."
-        )
-    )
-
     train_col, export_col = st.columns(2)
 
     with train_col:
@@ -1262,7 +1364,7 @@ else:
                         feedback_rows
                     )
 
-                    st.session_state.pop("fb", None)
+                    clear_prediction_cache()
 
                     st.success(
                         f"Training abgeschlossen. "
@@ -1346,7 +1448,7 @@ else:
 
                     delete_feedback(row["id"])
 
-                    st.session_state.pop("fb", None)
+                    clear_prediction_cache()
                     st.rerun()
 
     st.divider()
@@ -1363,6 +1465,7 @@ else:
 
         st.cache_resource.clear()
         st.cache_data.clear()
+        clear_prediction_cache()
 
         st.rerun()
 
