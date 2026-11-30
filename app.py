@@ -16,7 +16,7 @@ import zipfile
 # DRONE VISION AI
 # ==========================================
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 st.set_page_config(
     page_title="Drone Vision AI",
@@ -67,11 +67,19 @@ ACCENTS = {
 # HILFSFUNKTIONEN
 # ==========================================
 
+def active_model_path() -> Path:
+
+    if MODEL_LEARNED_PATH.exists():
+        return MODEL_LEARNED_PATH
+
+    return MODEL_PATH
+
+
 def clear_prediction_cache():
 
     for key in list(st.session_state.keys()):
 
-        if key.endswith("_scores") or key.endswith("_phase"):
+        if key.endswith(("_scores", "_phase", "_corr")):
             st.session_state.pop(key, None)
 
 
@@ -106,6 +114,12 @@ def image_to_data_uri(image: Image.Image) -> str:
     encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
 
     return "data:image/jpeg;base64," + encoded
+
+
+@st.cache_data(show_spinner=False)
+def banner_uri() -> str:
+
+    return image_to_data_uri(Image.open(BANNER_PATH))
 
 
 def model_version() -> str:
@@ -668,14 +682,6 @@ st.markdown(f"""
 # MODELL
 # ==========================================
 
-def active_model_path() -> Path:
-
-    if MODEL_LEARNED_PATH.exists():
-        return MODEL_LEARNED_PATH
-
-    return MODEL_PATH
-
-
 @st.cache_resource
 def load_model(path_string):
 
@@ -937,7 +943,7 @@ def preprocess(image: Image.Image):
     return np.expand_dims(array, axis=0)
 
 
-def predict_scores(image, model, labels, base_count):
+def predict_scores(image, model, labels):
 
     raw = model.predict(preprocess(image), verbose=0)[0]
 
@@ -952,6 +958,21 @@ def predict_scores(image, model, labels, base_count):
         scores = scores / total
 
     return scores
+
+
+def fit_to_labels(scores, label_count):
+
+    if len(scores) == label_count:
+        return scores
+
+    if len(scores) < label_count:
+
+        return np.concatenate([
+            scores,
+            np.zeros(label_count - len(scores), dtype=np.float32)
+        ])
+
+    return scores[:label_count]
 
 
 def pixel_descriptor(image):
@@ -1253,10 +1274,7 @@ st.html(f"""
 
 if BANNER_PATH.exists():
 
-    st.html(
-        f'<img class="banner-strip" '
-        f'src="{image_to_data_uri(Image.open(BANNER_PATH))}" alt="">'
-    )
+    st.html(f'<img class="banner-strip" src="{banner_uri()}" alt="">')
 
 status_slot = st.empty()
 
@@ -1339,15 +1357,17 @@ with right:
         state_key = f"fb_{image_hash}"
         scores_key = state_key + "_scores"
         phase_key = state_key + "_phase"
+        corr_key = state_key + "_corr"
         error_key = state_key + "_error"
 
         auto_analyze = st.session_state.get("auto_analyze", False)
 
-        if auto_analyze and scores_key not in st.session_state:
-            st.session_state[phase_key] = "scan"
-
         if phase_key not in st.session_state:
-            st.session_state[phase_key] = "idle"
+
+            st.session_state[phase_key] = (
+                "scan" if auto_analyze and scores_key not in st.session_state
+                else "idle"
+            )
 
         scanning = st.session_state.get(phase_key) == "scan"
 
@@ -1356,6 +1376,7 @@ with right:
         if control_a.button("🔍 Bild analysieren", use_container_width=True):
 
             st.session_state.pop(scores_key, None)
+            st.session_state.pop(corr_key, None)
             st.session_state.pop(error_key, None)
             st.session_state[phase_key] = "scan"
             st.rerun()
@@ -1375,36 +1396,17 @@ with right:
 
             st.toast(f"Gespeichert: {filename}")
 
-        scores = None
+        # -------- Analysephase --------
 
-        if scores_key in st.session_state:
-
-            scores = np.array(
-                st.session_state[scores_key], dtype=np.float32
-            )
-
-        final_label = None
-        final_confidence = 0.0
-        learned_note = None
-
-        if scores is not None:
+        if scanning:
 
             try:
 
                 labels = load_labels()
 
-                if len(scores) != len(labels):
-
-                    scores = predict_scores(
-                        image,
-                        load_model(str(active_model_path())),
-                        labels,
-                        len(_read_label_file(LABELS_PATH))
-                    )
-
-                model_index = int(np.argmax(scores))
-                model_label = labels[model_index]
-                model_confidence = float(scores[model_index]) * 100
+                scores = predict_scores(
+                    image, load_model(str(active_model_path())), labels
+                )
 
                 try:
                     embedder_kind, embedder = get_embedder(
@@ -1421,30 +1423,63 @@ with right:
                     st.session_state.get("learn_threshold", 0.88)
                 )
 
-                final_label = model_label
-                final_confidence = model_confidence
-
-                if correction is not None:
-
-                    if correction["type"] == "dupe":
-                        final_label = correction["label"]
-                        final_confidence = 100.0
-                        learned_note = "dieses Bild wurde bereits korrigiert"
-
-                    elif correction["label"] != model_label:
-                        final_label = correction["label"]
-                        final_confidence = correction["similarity"] * 100
-                        learned_note = (
-                            f"ähnliches Bild gelernt · "
-                            f"Ähnlichkeit {correction['similarity'] * 100:.0f}%"
-                        )
-
-                st.session_state[state_key + "_model_label"] = model_label
-                st.session_state[state_key + "_model_conf"] = model_confidence
+                st.session_state[scores_key] = scores.tolist()
+                st.session_state[corr_key] = correction
+                st.session_state[phase_key] = "done"
+                st.session_state.pop(error_key, None)
 
             except Exception as error:
 
+                st.session_state[phase_key] = "done"
                 st.session_state[error_key] = str(error)
+
+            st.rerun()
+
+        scores = None
+
+        if scores_key in st.session_state:
+
+            scores = np.array(
+                st.session_state[scores_key], dtype=np.float32
+            )
+
+        # -------- Rahmen --------
+
+        final_label = None
+        final_confidence = 0.0
+        model_label = None
+        model_confidence = 0.0
+        learned_note = None
+
+        if scores is not None and not scanning:
+
+            labels = load_labels()
+
+            scores = fit_to_labels(scores, len(labels))
+
+            model_index = int(np.argmax(scores))
+            model_label = labels[model_index]
+            model_confidence = float(scores[model_index]) * 100
+
+            final_label = model_label
+            final_confidence = model_confidence
+
+            correction = st.session_state.get(corr_key)
+
+            if correction is not None:
+
+                if correction["type"] == "dupe":
+                    final_label = correction["label"]
+                    final_confidence = 100.0
+                    learned_note = "dieses Bild wurde bereits korrigiert"
+
+                elif correction["label"] != model_label:
+                    final_label = correction["label"]
+                    final_confidence = correction["similarity"] * 100
+                    learned_note = (
+                        f"ähnliches Bild gelernt · "
+                        f"Ähnlichkeit {correction['similarity'] * 100:.0f}%"
+                    )
 
         frame_html = ['<div class="frame">']
         frame_html.append(f'<img src="{image_to_data_uri(image)}" alt="">')
@@ -1465,43 +1500,22 @@ with right:
 
         st.html("".join(frame_html))
 
-        if scanning:
-
-            try:
-
-                labels = load_labels()
-
-                scores = predict_scores(
-                    image,
-                    load_model(str(active_model_path())),
-                    labels,
-                    len(_read_label_file(LABELS_PATH))
-                )
-
-                st.session_state[scores_key] = scores.tolist()
-                st.session_state[phase_key] = "done"
-                st.session_state.pop(error_key, None)
-
-                st.rerun()
-
-            except Exception as error:
-
-                st.session_state[phase_key] = "done"
-                st.session_state[error_key] = str(error)
-                st.rerun()
-
-        elif error_key in st.session_state:
+        if error_key in st.session_state:
 
             st.error(
                 f"Das Modell konnte nicht ausgeführt werden: "
                 f"{st.session_state[error_key]}"
             )
 
+        elif scanning:
+
+            st.caption("Analyse läuft ...")
+
         elif scores is None:
 
             st.info("Bereit – klicke auf „Bild analysieren“.")
 
-        if scores is not None and final_label and error_key not in st.session_state:
+        if final_label and error_key not in st.session_state:
 
             conf_class = confidence_class(final_confidence)
 
@@ -1549,15 +1563,12 @@ with right:
                 </p>
                 """)
 
-            model_label_stored = st.session_state.get(state_key + "_model_label")
-
-            if learned_note and model_label_stored and model_label_stored != final_label:
+            if learned_note and model_label and model_label != final_label:
 
                 st.html(f"""
                 <p class="small-note">
                     Das Modell selbst sagte:
-                    <b>{model_label_stored}</b>
-                    ({st.session_state.get(state_key + "_model_conf", 0):.1f}%)
+                    <b>{model_label}</b> ({model_confidence:.1f}%)
                 </p>
                 """)
 
@@ -1592,6 +1603,7 @@ with right:
                     )
 
                     st.session_state[saved_key] = final_label
+                    st.session_state.pop(wrong_key, None)
 
                     st.toast(
                         "Korrektur aktualisiert" if updated
@@ -1603,10 +1615,9 @@ with right:
                 if col_no.button("❌ War falsch", use_container_width=True):
 
                     st.session_state[wrong_key] = True
+                    st.rerun()
 
                 if st.session_state.get(wrong_key):
-
-                    labels = load_labels()
 
                     options = labels + ["➕ Neue Kategorie anlegen"]
 
@@ -1654,9 +1665,14 @@ with right:
                                 final_confidence, "korrigiert"
                             )
 
-                            clear_prediction_cache()
+                            # Neu analysieren, damit die Korrektur
+                            # sofort sichtbar wird
+                            st.session_state.pop(scores_key, None)
+                            st.session_state.pop(corr_key, None)
+                            st.session_state[phase_key] = "scan"
 
                             st.session_state[saved_key] = target_label
+                            st.session_state.pop(wrong_key, None)
 
                             st.toast(
                                 "Korrektur aktualisiert" if updated
@@ -1725,12 +1741,17 @@ header_col, wipe_col = st.columns([3, 1])
 
 with header_col:
 
+    confirm_note = (
+        " · <b>Löschen bestätigen</b>"
+        if st.session_state.get("wipe_all") else ""
+    )
+
     st.html(f"""
     <div class="panel">
         <div class="panel-title">03 / GESPEICHERTE BILDER</div>
         <p class="small-note">
             {len(saved_images)} Bilder im App-Speicher.
-            Zum Löschen zweimal auf 🗑️ klicken.
+            Zum Löschen zweimal auf 🗑️ klicken.{confirm_note}
         </p>
     </div>
     """)
@@ -1755,10 +1776,6 @@ with wipe_col:
                 st.session_state["wipe_all"] = True
                 st.toast("Erneut klicken zum Bestätigen")
                 st.rerun()
-
-        if st.session_state.get("wipe_all"):
-
-            st.caption("Bestätigung offen")
 
 if not saved_images:
 
