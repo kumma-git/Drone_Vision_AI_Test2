@@ -17,7 +17,7 @@ import zipfile
 # DRONE VISION AI
 # ==========================================
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 
 MIN_FEEDBACK = 4
 TRAIN_COOLDOWN = 30
@@ -98,12 +98,12 @@ def confidence_class(value: float) -> str:
 def confidence_color(value: float) -> str:
 
     if value >= 70:
-        return "#9ec06a"
+        return "#a9d472"
 
     if value >= 40:
-        return "#d3a24f"
+        return "#f0b954"
 
-    return "#c97362"
+    return "#f08a70"
 
 
 def image_to_data_uri(image: Image.Image) -> str:
@@ -151,8 +151,8 @@ if CAMO_PATH.exists():
     background_css = f"""
         background-image:
             linear-gradient(
-                rgba(12, 17, 11, 0.82),
-                rgba(12, 17, 11, 0.82)
+                rgba(10, 14, 9, 0.88),
+                rgba(10, 14, 9, 0.88)
             ),
             url("data:image/jpeg;base64,{image_data}");
         background-size: cover;
@@ -161,7 +161,7 @@ if CAMO_PATH.exists():
     """
 
 else:
-    background_css = "background-color: #252c22;"
+    background_css = "background-color: #1e241c;"
 
 
 # ==========================================
@@ -176,10 +176,10 @@ st.markdown(f"""
 :root {{
     --olive: #89965d;
     --olive-bright: #bdc98b;
-    --panel: rgba(25, 31, 23, 0.96);
-    --text: #eef0e7;
-    --muted: #a8ad9e;
-    --line: #46503b;
+    --panel: rgba(20, 25, 18, 0.97);
+    --text: #f4f6ec;
+    --muted: #cbd1bd;
+    --line: #5c6849;
 }}
 
 .stApp {{
@@ -204,7 +204,7 @@ h1, h2, h3 {{
     align-items: center;
     justify-content: space-between;
     gap: 14px;
-    background: rgba(16, 21, 14, 0.94);
+    background: rgba(12, 16, 10, 0.96);
     border: 1px solid var(--line);
     border-left: 4px solid var(--olive);
     border-radius: 12px;
@@ -233,17 +233,23 @@ h1, h2, h3 {{
     font-size: 19px;
     font-weight: 700;
     letter-spacing: 2.2px;
-    color: #f1f3e8;
+    color: #ffffff;
 }}
 
-.hud-sub {{ font-size: 10px; letter-spacing: 2px; color: var(--muted); }}
+.hud-sub {{
+    font-size: 10px;
+    letter-spacing: 2px;
+    color: #c4cab6;
+    font-weight: 600;
+}}
 
 .hud-right {{
     display: flex;
     gap: 14px;
     font-size: 10px;
     letter-spacing: 1.5px;
-    color: var(--muted);
+    color: #d2d8c4;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
 }}
 
@@ -262,13 +268,13 @@ h1, h2, h3 {{
     padding: 11px 15px;
     margin-bottom: 13px;
     font-size: 13px;
-    font-weight: 600;
+    font-weight: 700;
 }}
 
 .status-banner.error {{
-    background: rgba(88, 39, 33, 0.95);
-    border: 1px solid #a85f52;
-    color: #f4d2ca;
+    background: #5a241d;
+    border: 1px solid #e07a63;
+    color: #ffe6df;
 }}
 
 .panel {{
@@ -277,42 +283,49 @@ h1, h2, h3 {{
     border-radius: 16px;
     padding: 21px;
     margin-bottom: 16px;
-    box-shadow: 0 8px 25px rgba(0,0,0,.25);
+    box-shadow: 0 8px 25px rgba(0,0,0,.35);
 }}
 
 .panel-title {{
     font-size: 21px;
     font-weight: 700;
     margin-bottom: 12px;
-    color: #f0f2e8;
+    color: #ffffff;
 }}
 
 .panel-title.small {{ font-size: 16px; margin-bottom: 8px; }}
 
 .metric-label {{
     font-size: 11px;
-    color: var(--muted);
+    color: #d5dbc7;
     letter-spacing: 1.6px;
     font-weight: 700;
 }}
 
 .prediction {{
     font-family: 'Barlow Condensed', sans-serif;
-    font-size: 36px;
-    color: var(--olive-bright);
+    font-size: 38px;
+    font-weight: 700;
+    color: #e9f3d0;
     margin-top: 4px;
     font-variant-numeric: tabular-nums;
+    text-shadow: 0 2px 6px rgba(0,0,0,.55);
 }}
 
-.prediction.conf-high {{ color: #b6d489; }}
-.prediction.conf-mid {{ color: #e3b96a; }}
-.prediction.conf-low {{ color: #d98b78; }}
+.prediction.conf-high {{ color: #d6f4a4; }}
+.prediction.conf-mid {{ color: #ffd479; }}
+.prediction.conf-low {{ color: #ff9d84; }}
 
-.small-note {{ font-size: 12px; color: var(--muted); }}
+.small-note {{
+    font-size: 12.5px;
+    color: #d3d8c6;
+    font-weight: 500;
+    line-height: 1.5;
+}}
 
 .badge-learned, .badge-confirm, .badge-low, .badge-unsure {{
     display: inline-block;
-    padding: 3px 10px;
+    padding: 4px 11px;
     border-radius: 999px;
     font-size: 10px;
     font-weight: 700;
@@ -321,27 +334,27 @@ h1, h2, h3 {{
 }}
 
 .badge-learned {{
-    background: #3c4a2a;
-    border: 1px solid #89965d;
-    color: #dbe6b8;
+    background: #2f3d1f;
+    border: 1px solid #a8c47a;
+    color: #e2f2c6;
 }}
 
 .badge-confirm {{
-    background: #2b3a24;
-    border: 1px solid #6f8a4a;
-    color: #cfe0a8;
+    background: #24301d;
+    border: 1px solid #8fae66;
+    color: #dff0c0;
 }}
 
 .badge-low {{
-    background: #4a2f26;
-    border: 1px solid #a85f52;
-    color: #f0cfc4;
+    background: #4a2419;
+    border: 1px solid #e07a63;
+    color: #ffdcd2;
 }}
 
 .badge-unsure {{
-    background: #3a3626;
-    border: 1px solid #a08c4a;
-    color: #e8dda8;
+    background: #3b3418;
+    border: 1px solid #c7a94f;
+    color: #f7e9b2;
 }}
 
 .frame {{
@@ -349,7 +362,7 @@ h1, h2, h3 {{
     border-radius: 12px;
     overflow: hidden;
     border: 1px solid var(--line);
-    background: #14180f;
+    background: #0f130c;
     margin-bottom: 10px;
 }}
 
@@ -359,8 +372,8 @@ h1, h2, h3 {{
     position: absolute;
     width: 20px;
     height: 20px;
-    border: 2px solid var(--olive-bright);
-    opacity: 0.85;
+    border: 2px solid #d3e0ab;
+    opacity: 0.95;
 }}
 
 .corner.tl {{ top: 10px; left: 10px; border-right: 0; border-bottom: 0; }}
@@ -375,7 +388,7 @@ h1, h2, h3 {{
     width: 26px;
     height: 26px;
     margin: -13px 0 0 -13px;
-    border: 1px solid rgba(238, 240, 231, 0.45);
+    border: 1px solid rgba(255, 255, 255, 0.7);
     border-radius: 50%;
 }}
 
@@ -383,7 +396,7 @@ h1, h2, h3 {{
 .crosshair::after {{
     content: "";
     position: absolute;
-    background: rgba(238, 240, 231, 0.45);
+    background: rgba(255, 255, 255, 0.7);
 }}
 
 .crosshair::before {{ left: 50%; top: -7px; width: 1px; height: 5px; }}
@@ -393,13 +406,13 @@ h1, h2, h3 {{
     position: absolute;
     left: 12px;
     bottom: 12px;
-    background: rgba(12, 17, 11, 0.88);
-    border: 1px solid var(--olive);
-    color: #e7edcf;
-    font-size: 11px;
+    background: rgba(6, 9, 5, 0.95);
+    border: 1.5px solid #cfe0a6;
+    color: #f6fbe8;
+    font-size: 12px;
     font-weight: 700;
     letter-spacing: 1.2px;
-    padding: 4px 10px;
+    padding: 5px 11px;
     border-radius: 6px;
     font-variant-numeric: tabular-nums;
 }}
@@ -409,8 +422,8 @@ h1, h2, h3 {{
     left: 0;
     right: 0;
     height: 2px;
-    background: linear-gradient(90deg, transparent, var(--olive-bright), transparent);
-    box-shadow: 0 0 14px var(--olive-bright);
+    background: linear-gradient(90deg, transparent, #e4f2bc, transparent);
+    box-shadow: 0 0 14px #d3e0ab;
     animation: scan 1.5s linear infinite;
 }}
 
@@ -420,21 +433,29 @@ h1, h2, h3 {{
     100% {{ top: 4%; }}
 }}
 
-.bar-row {{ margin-bottom: 9px; }}
+.bar-row {{ margin-bottom: 11px; }}
 
 .bar-head {{
     display: flex;
     justify-content: space-between;
-    font-size: 12px;
-    margin-bottom: 3px;
+    gap: 10px;
+    font-size: 13px;
+    font-weight: 600;
+    color: #eef2e3;
+    margin-bottom: 4px;
 }}
 
-.bar-value {{ font-variant-numeric: tabular-nums; font-weight: 700; }}
+.bar-value {{
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+    color: #ffffff;
+}}
 
 .bar-track {{
-    height: 7px;
-    background: #2a3222;
-    border-radius: 4px;
+    height: 9px;
+    background: #151b12;
+    border: 1px solid #3d4632;
+    border-radius: 5px;
     overflow: hidden;
 }}
 
@@ -451,34 +472,35 @@ h1, h2, h3 {{
     border: 1px solid var(--line);
     border-radius: 8px;
     overflow: hidden;
-    background: #14180f;
+    background: #0f130c;
 }}
 
 .neighbor img {{ display: block; width: 100%; height: 78px; object-fit: cover; }}
 
 .neighbor span {{
     display: block;
-    font-size: 10px;
+    font-size: 11px;
+    font-weight: 600;
     padding: 4px 6px;
-    color: #c9d2b6;
+    color: #e9f0da;
     font-variant-numeric: tabular-nums;
 }}
 
 .zone-panel {{
-    background: rgba(48, 42, 24, 0.96);
-    border: 1px solid #6f6034;
-    border-left: 4px solid #d8b95a;
+    background: rgba(52, 45, 24, 0.97);
+    border: 1px solid #8a7740;
+    border-left: 4px solid #e5c46a;
     border-radius: 16px;
     padding: 21px;
     margin-bottom: 16px;
 }}
 
-.zone-panel .panel-title {{ color: #f4e3ac; }}
-.zone-panel .small-note {{ color: #bdb197; }}
+.zone-panel .panel-title {{ color: #fff2c9; }}
+.zone-panel .small-note {{ color: #ece0c0; }}
 
 .train-zone {{
-    background: rgba(48, 42, 24, 0.96);
-    border: 1px solid #6f6034;
+    background: rgba(52, 45, 24, 0.97);
+    border: 1px solid #8a7740;
     border-radius: 14px;
     padding: 16px 18px;
     margin: 4px 0 20px 0;
@@ -490,15 +512,15 @@ h1, h2, h3 {{
 .train-metric-label {{
     font-size: 10px;
     letter-spacing: 1.5px;
-    color: #c2b18a;
+    color: #e2d3a8;
     font-weight: 700;
 }}
 
 .train-metric-value {{
     font-family: 'Barlow Condensed', sans-serif;
-    font-size: 30px;
+    font-size: 31px;
     font-weight: 700;
-    color: #f0d78a;
+    color: #ffdf95;
     line-height: 1.15;
     margin-top: 2px;
     font-variant-numeric: tabular-nums;
@@ -507,8 +529,8 @@ h1, h2, h3 {{
 .dup-flag {{
     display: inline-block;
     background: #4a3f1f;
-    border: 1px solid #a08c4a;
-    color: #e8dda8;
+    border: 1px solid #c7a94f;
+    color: #f7e9b2;
     font-size: 9px;
     font-weight: 700;
     letter-spacing: 1px;
@@ -518,15 +540,15 @@ h1, h2, h3 {{
 }}
 
 div[data-testid="stFileUploader"] {{
-    background: #252c22;
-    border: 1px dashed var(--olive);
+    background: #1c2219;
+    border: 1px dashed #a8bd7c;
     border-radius: 13px;
     padding: 14px;
 }}
 
 .stButton > button {{
     background: var(--olive);
-    color: #11150f;
+    color: #0b0f08;
     border: 0;
     border-radius: 9px;
     font-weight: 700;
@@ -534,12 +556,12 @@ div[data-testid="stFileUploader"] {{
 
 .stButton > button:hover {{
     background: var(--olive-bright);
-    color: #10140e;
+    color: #0b0f08;
 }}
 
 div[data-testid="stDownloadButton"] > button {{
     background: var(--olive);
-    color: #11150f;
+    color: #0b0f08;
     border: 0;
     border-radius: 9px;
     font-weight: 700;
@@ -548,18 +570,22 @@ div[data-testid="stDownloadButton"] > button {{
 
 div[data-testid="stDownloadButton"] > button:hover {{
     background: var(--olive-bright);
-    color: #10140e;
+    color: #0b0f08;
 }}
 
 div[data-testid="stImage"] img {{ border-radius: 10px; }}
 
-hr {{ border-color: #41483a; }}
+hr {{ border-color: #4d573f; }}
 
 footer {{ visibility: hidden; }}
 
 section[data-testid="stSidebar"] {{
-    background: rgba(16, 21, 14, 0.97);
+    background: rgba(12, 16, 10, 0.98);
     border-right: 1px solid var(--line);
+}}
+
+section[data-testid="stSidebar"] * {{
+    color: #e8ecdf;
 }}
 
 @media (max-width: 700px) {{
@@ -576,7 +602,7 @@ section[data-testid="stSidebar"] {{
 
     .train-zone {{ grid-template-columns: 1fr; }}
 
-    .prediction {{ font-size: 30px; }}
+    .prediction {{ font-size: 32px; }}
 
     .neighbor-row {{ grid-template-columns: repeat(2, 1fr); }}
 }}
@@ -861,9 +887,6 @@ def merge_label(source, target):
 
         if row["correct"] == source:
             row["correct"] = target
-
-        if row["predicted"] == source:
-            row["predicted"] = source
 
     rewrite_feedback(rows)
 
@@ -1351,7 +1374,7 @@ def augment(image: Image.Image, count: int):
     return variants
 
 
-def evaluate(model, samples, labels, label_count):
+def evaluate(model, samples, label_count):
 
     if not samples:
         return 0.0
@@ -1379,9 +1402,7 @@ def finetune(all_labels, feedback, epochs, lr, aug_count, val_share, unfreeze):
     entries = [row for row in feedback if row["correct"] in labels]
 
     if len(entries) < MIN_FEEDBACK:
-        raise ValueError(
-            f"Mindestens {MIN_FEEDBACK} Korrekturen nötig."
-        )
+        raise ValueError(f"Mindestens {MIN_FEEDBACK} Korrekturen nötig.")
 
     random.shuffle(entries)
 
@@ -1511,10 +1532,10 @@ def finetune(all_labels, feedback, epochs, lr, aug_count, val_share, unfreeze):
         )
 
     train_accuracy = float(history.history["accuracy"][-1])
-    val_after = evaluate(model, val_samples, labels, len(labels))
+    val_after = evaluate(model, val_samples, len(labels))
 
     original = tf.keras.models.load_model(str(MODEL_PATH), compile=False)
-    val_before = evaluate(original, val_samples, labels, len(labels))
+    val_before = evaluate(original, val_samples, len(labels))
 
     model.save(MODEL_LEARNED_PATH)
 
@@ -2573,7 +2594,7 @@ else:
                 <div class="train-metric-label">NACHHER (PRÜFSET)</div>
                 <div class="train-metric-value">
                     {after:.0f}%
-                    <span style="font-size:14px;color:#c2b18a;">
+                    <span style="font-size:14px;color:#e2d3a8;">
                         ({delta:+.0f})
                     </span>
                 </div>
@@ -2812,8 +2833,8 @@ if TRAINING_STATS_PATH.exists():
 st.html(f"""
 <div style="
     text-align:center;
-    color:#a0a68f;
-    font-size:11px;
+    color:#c6ccb8;
+    font-size:11.5px;
     margin-top:25px;
     letter-spacing:1px;
     font-variant-numeric:tabular-nums;
