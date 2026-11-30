@@ -145,6 +145,11 @@ h1, h2, h3 {{
     color: #f0f2e8;
 }}
 
+.panel-title.small {{
+    font-size: 16px;
+    margin-bottom: 8px;
+}}
+
 .metric-label {{
     font-size: 11px;
     color: var(--muted);
@@ -932,33 +937,15 @@ with left:
 
     learned_model_active = MODEL_LEARNED_PATH.exists()
 
-    st.html(f"""
-    <div class="panel">
-        <div class="panel-title">02 / MODELLSTATUS</div>
-
-        <p>
-            <span style="color:#b9c78a;">●</span>
-            Modell-Datei:
-            <b>{"keras_model_learned.h5" if learned_model_active else "keras_model.h5"}</b>
-        </p>
-
-        <p>
-            <span style="color:#b9c78a;">●</span>
-            Gelernte Korrekturen: <b>{feedback_count}</b>
-        </p>
-
-        <p>
-            <span style="color:#b9c78a;">●</span>
-            Klassen-Datei: <b>labels.txt</b>
-        </p>
-
-        <p class="small-note">
-            Eingabegröße: 224 × 224 Pixel
-        </p>
-    </div>
-    """)
-
     if feedback_count > 0:
+
+        st.html("""
+        <div class="panel">
+            <div class="panel-title small">
+                ERINNERUNGS-EMPFINDLICHKEIT
+            </div>
+        </div>
+        """)
 
         st.session_state["learn_threshold"] = st.slider(
             "Empfindlichkeit der Erinnerung",
@@ -966,6 +953,7 @@ with left:
             max_value=0.99,
             value=st.session_state.get("learn_threshold", 0.88),
             step=0.01,
+            label_visibility="collapsed",
             help=(
                 "Niedrig = mehr ähnliche Bilder werden übernommen, "
                 "höher = nur sehr ähnliche Bilder."
@@ -981,7 +969,7 @@ with right:
 
     st.html("""
     <div class="panel">
-        <div class="panel-title">03 / ANALYSEERGEBNIS</div>
+        <div class="panel-title">02 / ANALYSEERGEBNIS</div>
     </div>
     """)
 
@@ -1280,7 +1268,7 @@ with right:
 
 
 # ==========================================
-# 04 / BILDERGALERIE
+# 03 / BILDERGALERIE
 # ==========================================
 
 st.divider()
@@ -1288,7 +1276,7 @@ st.divider()
 st.html("""
 <div class="panel">
     <div class="panel-title">
-        04 / GESPEICHERTE BILDER
+        03 / GESPEICHERTE BILDER
     </div>
 
     <p class="small-note">
@@ -1336,7 +1324,7 @@ else:
 
 
 # ==========================================
-# 05 / TRAINING MIT KORREKTUREN
+# 04 / TRAINING MIT KORREKTUREN
 # ==========================================
 
 st.divider()
@@ -1344,7 +1332,7 @@ st.divider()
 st.html("""
 <div class="zone-panel">
     <div class="panel-title">
-        05 / KI MIT DEINEN KORREKTUREN TRAINIEREN
+        04 / KI MIT DEINEN KORREKTUREN TRAINIEREN
     </div>
 
     <p class="small-note">
@@ -1534,6 +1522,44 @@ else:
         clear_prediction_cache()
 
         st.rerun()
+
+
+# ==========================================
+# 05 / MODELLSTATUS
+# ==========================================
+
+st.divider()
+
+st.html(f"""
+<div class="panel">
+    <div class="panel-title small">05 / MODELLSTATUS</div>
+
+    <p>
+        <span style="color:#b9c78a;">●</span>
+        Modell-Datei:
+        <b>{"keras_model_learned.h5" if learned_model_active else "keras_model.h5"}</b>
+    </p>
+
+    <p>
+        <span style="color:#b9c78a;">●</span>
+        Gelernte Korrekturen: <b>{feedback_count}</b>
+    </p>
+
+    <p>
+        <span style="color:#b9c78a;">●</span>
+        Klassen-Datei: <b>labels.txt</b>
+    </p>
+
+    <p>
+        <span style="color:#b9c78a;">●</span>
+        Hintergrund: <b>Flecktarn</b>
+    </p>
+
+    <p class="small-note">
+        Eingabegröße: 224 × 224 Pixel
+    </p>
+</div>
+""")
 
 
 # ==========================================
