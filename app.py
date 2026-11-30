@@ -277,6 +277,29 @@ def last_dense_index(model):
     return len(model.layers) - 1
 
 
+def build_prefix(model, cut, freeze=False):
+
+    # Frischer Input, Schichten manuell durchreichen.
+    # Keine Graph-Verkabelung nötig -> funktioniert bei jedem Modellaufbau.
+    inputs = tf.keras.Input(shape=(IMAGE_SIZE[0], IMAGE_SIZE[1], 3))
+
+    x = inputs
+    used = []
+
+    for layer in model.layers[:cut]:
+
+        if isinstance(layer, tf.keras.layers.InputLayer):
+            continue
+
+        if freeze:
+            layer.trainable = False
+
+        x = layer(x)
+        used.append(layer)
+
+    return inputs, x, used
+
+
 @st.cache_resource
 def get_embedder(path_string):
 
@@ -284,12 +307,11 @@ def get_embedder(path_string):
 
     cut = max(last_dense_index(model), 1)
 
-    # Weg 1: Schichten als neues Sequential nachbauen
     try:
 
-        embedder = tf.keras.Sequential(model.layers[:cut])
+        inputs, output, _ = build_prefix(model, cut)
 
-        embedder.build((None, IMAGE_SIZE[0], IMAGE_SIZE[1], 3))
+        embedder = tf.keras.Model(inputs, output)
 
         embedder.predict(
             np.zeros((1, 224, 224, 3), dtype=np.float32),
@@ -299,23 +321,7 @@ def get_embedder(path_string):
         return "deep", embedder
 
     except Exception:
-        pass
-
-    # Weg 2: Graph-Verkabelung
-    try:
-
-        embedder = tf.keras.Model(
-            model.inputs,
-            model.layers[cut - 1].output
-        )
-
-        return "deep", embedder
-
-    except Exception:
-        pass
-
-    # Weg 3: Pixel-Deskriptor
-    return "pixel", None
+        return "pixel", None
 
 
 # ==========================================
@@ -716,43 +722,17 @@ def finetune(all_labels, feedback, epochs=14):
 
     dense_index = last_dense_index(base_model)
 
-    model = None
-    frozen_count = 0
+    inputs, x, frozen_layers = build_prefix(
+        base_model,
+        dense_index,
+        freeze=True
+    )
 
-    # Kopf direkt im Sequential austauschen
-    try:
+    x = tf.keras.layers.Dense(256, activation="relu")(x)
+    x = tf.keras.layers.Dropout(0.35)(x)
+    output = tf.keras.layers.Dense(len(labels), activation="softmax")(x)
 
-        if isinstance(base_model, tf.keras.Sequential):
-
-            while len(base_model.layers) > dense_index:
-                base_model.pop()
-
-            base_model.add(tf.keras.layers.Dense(256, activation="relu"))
-            base_model.add(tf.keras.layers.Dropout(0.35))
-            base_model.add(
-                tf.keras.layers.Dense(len(labels), activation="softmax")
-            )
-
-            model = base_model
-            frozen_count = dense_index
-
-    except Exception:
-        model = None
-
-    # Sonst klassisch über den Graphen
-    if model is None:
-
-        feature_output = base_model.layers[max(dense_index - 1, 0)].output
-
-        x = tf.keras.layers.Dense(256, activation="relu")(feature_output)
-        x = tf.keras.layers.Dropout(0.35)(x)
-        output = tf.keras.layers.Dense(len(labels), activation="softmax")(x)
-
-        model = tf.keras.Model(base_model.inputs, output)
-        frozen_count = len(base_model.layers)
-
-    for layer in model.layers[:frozen_count]:
-        layer.trainable = False
+    model = tf.keras.Model(inputs, output)
 
     model.compile(
         optimizer=tf.keras.optimizers.Adam(1e-3),
@@ -803,7 +783,7 @@ def finetune(all_labels, feedback, epochs=14):
 
         unfrozen = 0
 
-        for layer in reversed(model.layers[:frozen_count]):
+        for layer in reversed(frozen_layers):
 
             if unfrozen >= 12:
                 break
@@ -1336,6 +1316,18 @@ else:
         "Gelerntes Modell",
         "aktiv" if MODEL_LEARNED_PATH.exists() else "inaktiv"
     )
+
+    try:
+        active_kind, _ = get_embedder(str(active_model_path()))
+    except Exception:
+        active_kind = "pixel"
+
+    st.html(f"""
+    <p class="small-note">
+        Merkmals-Erkennung:
+        <b>{"Netz" if active_kind == "deep" else "Pixel-Fallback"}</b>
+    </p>
+    """)
 
     with st.expander("Verteilung der Korrekturen"):
 
