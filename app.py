@@ -190,6 +190,56 @@ h1, h2, h3 {{
     color: var(--muted);
 }}
 
+/* ---------- Trainingszone: eigener Farbraum ---------- */
+
+.zone-panel {{
+    background: rgba(48, 42, 24, 0.96);
+    border: 1px solid #6f6034;
+    border-left: 4px solid #d8b95a;
+    border-radius: 16px;
+    padding: 21px;
+    margin-bottom: 16px;
+    box-shadow: 0 8px 25px rgba(0,0,0,.25);
+}}
+
+.zone-panel .panel-title {{
+    color: #f4e3ac;
+}}
+
+.zone-panel .small-note {{
+    color: #bdb197;
+}}
+
+.train-zone {{
+    background: rgba(48, 42, 24, 0.96);
+    border: 1px solid #6f6034;
+    border-radius: 14px;
+    padding: 16px 18px;
+    margin: 4px 0 20px 0;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+    box-shadow: inset 0 0 0 1px rgba(216, 185, 90, 0.08);
+}}
+
+.train-metric-label {{
+    font-size: 10px;
+    letter-spacing: 1.5px;
+    color: #c2b18a;
+    font-weight: 700;
+}}
+
+.train-metric-value {{
+    font-family: 'Barlow Condensed', sans-serif;
+    font-size: 30px;
+    font-weight: 700;
+    color: #f0d78a;
+    line-height: 1.15;
+    margin-top: 2px;
+}}
+
+/* ---------- Knöpfe ---------- */
+
 div[data-testid="stFileUploader"] {{
     background: #252c22;
     border: 1px dashed #89965d;
@@ -206,6 +256,20 @@ div[data-testid="stFileUploader"] {{
 }}
 
 .stButton > button:hover {{
+    background: #b1bd82;
+    color: #10140e;
+}}
+
+div[data-testid="stDownloadButton"] > button {{
+    background: #89965d;
+    color: #11150f;
+    border: 0;
+    border-radius: 9px;
+    font-weight: 700;
+    width: 100%;
+}}
+
+div[data-testid="stDownloadButton"] > button:hover {{
     background: #b1bd82;
     color: #10140e;
 }}
@@ -1278,7 +1342,7 @@ else:
 st.divider()
 
 st.html("""
-<div class="panel">
+<div class="zone-panel">
     <div class="panel-title">
         05 / KI MIT DEINEN KORREKTUREN TRAINIEREN
     </div>
@@ -1308,14 +1372,24 @@ else:
     for row in feedback_rows:
         per_class[row["correct"]] = per_class.get(row["correct"], 0) + 1
 
-    metric_a, metric_b, metric_c = st.columns(3)
-
-    metric_a.metric("Korrekturen gesamt", len(feedback_rows))
-    metric_b.metric("Kategorien betroffen", len(per_class))
-    metric_c.metric(
-        "Gelerntes Modell",
-        "aktiv" if MODEL_LEARNED_PATH.exists() else "inaktiv"
-    )
+    st.html(f"""
+    <div class="train-zone">
+        <div>
+            <div class="train-metric-label">KORREKTUREN GESAMT</div>
+            <div class="train-metric-value">{len(feedback_rows)}</div>
+        </div>
+        <div>
+            <div class="train-metric-label">KATEGORIEN BETROFFEN</div>
+            <div class="train-metric-value">{len(per_class)}</div>
+        </div>
+        <div>
+            <div class="train-metric-label">GELERNTES MODELL</div>
+            <div class="train-metric-value">
+                {"aktiv" if MODEL_LEARNED_PATH.exists() else "inaktiv"}
+            </div>
+        </div>
+    </div>
+    """)
 
     try:
         active_kind, _ = get_embedder(str(active_model_path()))
