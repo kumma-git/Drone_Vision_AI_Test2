@@ -1,8 +1,9 @@
 import streamlit as st
 import tensorflow as tf
 import numpy as np
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageOps
 from pathlib import Path
+from collections import Counter
 import base64
 import csv
 import io
@@ -16,7 +17,11 @@ import zipfile
 # DRONE VISION AI
 # ==========================================
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
+
+MIN_FEEDBACK = 4
+TRAIN_COOLDOWN = 30
+MAX_BATCH = 50
 
 st.set_page_config(
     page_title="Drone Vision AI",
@@ -30,11 +35,13 @@ MODEL_PATH = BASE_DIR / "keras_model.h5"
 MODEL_LEARNED_PATH = BASE_DIR / "keras_model_learned.h5"
 LABELS_PATH = BASE_DIR / "labels.txt"
 EXTRA_LABELS_PATH = BASE_DIR / "labels_extra.txt"
+LABEL_RENAMES_PATH = BASE_DIR / "label_renames.json"
 CAMO_PATH = BASE_DIR / "flecktarn.jpg"
 BANNER_PATH = BASE_DIR / "drone_banner.png"
 
 SAVED_IMAGES_DIR = BASE_DIR / "saved_images"
 SAVED_IMAGES_DIR.mkdir(exist_ok=True)
+SAVED_INDEX_PATH = SAVED_IMAGES_DIR / "index.json"
 
 FEEDBACK_DIR = BASE_DIR / "feedback"
 FEEDBACK_IMAGES_DIR = FEEDBACK_DIR / "images"
@@ -43,14 +50,8 @@ FEEDBACK_CSV = FEEDBACK_DIR / "feedback.csv"
 TRAINING_STATS_PATH = FEEDBACK_DIR / "training_stats.json"
 
 FEEDBACK_FIELDS = [
-    "id",
-    "timestamp",
-    "image_file",
-    "predicted",
-    "correct",
-    "confidence",
-    "hash",
-    "source",
+    "id", "timestamp", "image_file", "predicted", "correct",
+    "confidence", "hash", "source", "deleted",
 ]
 
 IMAGE_SIZE = (224, 224)
@@ -111,9 +112,16 @@ def image_to_data_uri(image: Image.Image) -> str:
 
     image.convert("RGB").save(buffer, format="JPEG", quality=88)
 
-    encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
+    return "data:image/jpeg;base64," + base64.b64encode(
+        buffer.getvalue()
+    ).decode("utf-8")
 
-    return "data:image/jpeg;base64," + encoded
+
+def load_upright(data: bytes) -> Image.Image:
+
+    image = Image.open(io.BytesIO(data))
+
+    return ImageOps.exif_transpose(image).convert("RGB")
 
 
 @st.cache_data(show_spinner=False)
@@ -138,9 +146,7 @@ def model_version() -> str:
 
 if CAMO_PATH.exists():
 
-    image_data = base64.b64encode(
-        CAMO_PATH.read_bytes()
-    ).decode("utf-8")
+    image_data = base64.b64encode(CAMO_PATH.read_bytes()).decode("utf-8")
 
     background_css = f"""
         background-image:
@@ -193,8 +199,6 @@ h1, h2, h3 {{
     letter-spacing: 0.7px;
 }}
 
-/* ---------- HUD ---------- */
-
 .hud {{
     display: flex;
     align-items: center;
@@ -208,18 +212,13 @@ h1, h2, h3 {{
     margin-bottom: 12px;
 }}
 
-.hud-left {{
-    display: flex;
-    align-items: center;
-    gap: 10px;
-}}
+.hud-left {{ display: flex; align-items: center; gap: 10px; }}
 
 .hud-dot {{
     width: 9px;
     height: 9px;
     border-radius: 50%;
     background: var(--olive-bright);
-    box-shadow: 0 0 0 0 rgba(189, 201, 139, 0.7);
     animation: pulse 2.2s infinite;
 }}
 
@@ -237,11 +236,7 @@ h1, h2, h3 {{
     color: #f1f3e8;
 }}
 
-.hud-sub {{
-    font-size: 10px;
-    letter-spacing: 2px;
-    color: var(--muted);
-}}
+.hud-sub {{ font-size: 10px; letter-spacing: 2px; color: var(--muted); }}
 
 .hud-right {{
     display: flex;
@@ -262,8 +257,6 @@ h1, h2, h3 {{
     display: block;
 }}
 
-/* ---------- Statusbanner ---------- */
-
 .status-banner {{
     border-radius: 11px;
     padding: 11px 15px;
@@ -277,14 +270,6 @@ h1, h2, h3 {{
     border: 1px solid #a85f52;
     color: #f4d2ca;
 }}
-
-.status-banner.warn {{
-    background: rgba(78, 62, 26, 0.95);
-    border: 1px solid #c9963f;
-    color: #f1e0b6;
-}}
-
-/* ---------- Panels ---------- */
 
 .panel {{
     background: var(--panel);
@@ -302,10 +287,7 @@ h1, h2, h3 {{
     color: #f0f2e8;
 }}
 
-.panel-title.small {{
-    font-size: 16px;
-    margin-bottom: 8px;
-}}
+.panel-title.small {{ font-size: 16px; margin-bottom: 8px; }}
 
 .metric-label {{
     font-size: 11px;
@@ -326,53 +308,41 @@ h1, h2, h3 {{
 .prediction.conf-mid {{ color: #e3b96a; }}
 .prediction.conf-low {{ color: #d98b78; }}
 
-.small-note {{
-    font-size: 12px;
-    color: var(--muted);
+.small-note {{ font-size: 12px; color: var(--muted); }}
+
+.badge-learned, .badge-confirm, .badge-low, .badge-unsure {{
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1.3px;
+    margin-bottom: 8px;
 }}
 
-/* ---------- Badges ---------- */
-
 .badge-learned {{
-    display: inline-block;
     background: #3c4a2a;
     border: 1px solid #89965d;
     color: #dbe6b8;
-    padding: 3px 10px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 1.3px;
-    margin-bottom: 8px;
 }}
 
 .badge-confirm {{
-    display: inline-block;
     background: #2b3a24;
     border: 1px solid #6f8a4a;
     color: #cfe0a8;
-    padding: 3px 10px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 1.3px;
-    margin-bottom: 8px;
 }}
 
 .badge-low {{
-    display: inline-block;
     background: #4a2f26;
     border: 1px solid #a85f52;
     color: #f0cfc4;
-    padding: 3px 10px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 1.3px;
-    margin-bottom: 8px;
 }}
 
-/* ---------- Bildrahmen ---------- */
+.badge-unsure {{
+    background: #3a3626;
+    border: 1px solid #a08c4a;
+    color: #e8dda8;
+}}
 
 .frame {{
     position: relative;
@@ -383,10 +353,7 @@ h1, h2, h3 {{
     margin-bottom: 10px;
 }}
 
-.frame img {{
-    display: block;
-    width: 100%;
-}}
+.frame img {{ display: block; width: 100%; }}
 
 .corner {{
     position: absolute;
@@ -453,11 +420,7 @@ h1, h2, h3 {{
     100% {{ top: 4%; }}
 }}
 
-/* ---------- Balken ---------- */
-
-.bar-row {{
-    margin-bottom: 9px;
-}}
+.bar-row {{ margin-bottom: 9px; }}
 
 .bar-head {{
     display: flex;
@@ -466,10 +429,7 @@ h1, h2, h3 {{
     margin-bottom: 3px;
 }}
 
-.bar-value {{
-    font-variant-numeric: tabular-nums;
-    font-weight: 700;
-}}
+.bar-value {{ font-variant-numeric: tabular-nums; font-weight: 700; }}
 
 .bar-track {{
     height: 7px;
@@ -478,12 +438,31 @@ h1, h2, h3 {{
     overflow: hidden;
 }}
 
-.bar-fill {{
-    height: 100%;
-    border-radius: 4px;
+.bar-fill {{ height: 100%; border-radius: 4px; }}
+
+.neighbor-row {{
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin: 8px 0 12px 0;
 }}
 
-/* ---------- Trainingszone ---------- */
+.neighbor {{
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow: hidden;
+    background: #14180f;
+}}
+
+.neighbor img {{ display: block; width: 100%; height: 78px; object-fit: cover; }}
+
+.neighbor span {{
+    display: block;
+    font-size: 10px;
+    padding: 4px 6px;
+    color: #c9d2b6;
+    font-variant-numeric: tabular-nums;
+}}
 
 .zone-panel {{
     background: rgba(48, 42, 24, 0.96);
@@ -492,7 +471,6 @@ h1, h2, h3 {{
     border-radius: 16px;
     padding: 21px;
     margin-bottom: 16px;
-    box-shadow: 0 8px 25px rgba(0,0,0,.25);
 }}
 
 .zone-panel .panel-title {{ color: #f4e3ac; }}
@@ -526,7 +504,18 @@ h1, h2, h3 {{
     font-variant-numeric: tabular-nums;
 }}
 
-/* ---------- Widgets ---------- */
+.dup-flag {{
+    display: inline-block;
+    background: #4a3f1f;
+    border: 1px solid #a08c4a;
+    color: #e8dda8;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    margin-bottom: 4px;
+}}
 
 div[data-testid="stFileUploader"] {{
     background: #252c22;
@@ -562,58 +551,34 @@ div[data-testid="stDownloadButton"] > button:hover {{
     color: #10140e;
 }}
 
-div[data-testid="stImage"] img {{
-    border-radius: 10px;
-}}
+div[data-testid="stImage"] img {{ border-radius: 10px; }}
 
-hr {{
-    border-color: #41483a;
-}}
+hr {{ border-color: #41483a; }}
 
-footer {{
-    visibility: hidden;
-}}
+footer {{ visibility: hidden; }}
 
 section[data-testid="stSidebar"] {{
     background: rgba(16, 21, 14, 0.97);
     border-right: 1px solid var(--line);
 }}
 
-/* ---------- Mobil ---------- */
-
 @media (max-width: 700px) {{
 
-    div[data-testid="stHorizontalBlock"] {{
-        flex-direction: column;
-        gap: 0.6rem;
-    }}
+    div[data-testid="stHorizontalBlock"] {{ flex-direction: column; gap: 0.6rem; }}
 
-    .block-container {{
-        padding-left: 0.7rem;
-        padding-right: 0.7rem;
-    }}
+    .block-container {{ padding-left: 0.7rem; padding-right: 0.7rem; }}
 
-    .hud {{
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 6px;
-    }}
+    .hud {{ flex-direction: column; align-items: flex-start; gap: 6px; }}
 
-    .hud-right {{
-        flex-wrap: wrap;
-    }}
+    .hud-right {{ flex-wrap: wrap; }}
 
-    .banner-strip {{
-        height: 78px;
-    }}
+    .banner-strip {{ height: 78px; }}
 
-    .train-zone {{
-        grid-template-columns: 1fr;
-    }}
+    .train-zone {{ grid-template-columns: 1fr; }}
 
-    .prediction {{
-        font-size: 30px;
-    }}
+    .prediction {{ font-size: 30px; }}
+
+    .neighbor-row {{ grid-template-columns: repeat(2, 1fr); }}
 }}
 
 </style>
@@ -634,7 +599,6 @@ with st.sidebar:
         index=list(ACCENTS.keys()).index(
             st.session_state.get("accent_name", "Oliv")
         ),
-        horizontal=False
     )
 
     st.session_state["accent_name"] = accent_name
@@ -650,12 +614,34 @@ with st.sidebar:
         min_value=0.70,
         max_value=0.99,
         value=st.session_state.get("learn_threshold", 0.88),
-        step=0.01,
-        help=(
-            "Niedrig = mehr ähnliche Bilder werden übernommen, "
-            "höher = nur sehr ähnliche Bilder."
-        )
+        step=0.01
     )
+
+    with st.expander("Erweitertes Training"):
+
+        st.session_state["train_epochs"] = st.slider(
+            "Epochen", 5, 30, st.session_state.get("train_epochs", 14)
+        )
+
+        st.session_state["train_lr"] = st.select_slider(
+            "Lernrate",
+            options=[0.0001, 0.0005, 0.001, 0.002],
+            value=st.session_state.get("train_lr", 0.001)
+        )
+
+        st.session_state["train_aug"] = st.slider(
+            "Varianten pro Bild", 2, 12, st.session_state.get("train_aug", 8)
+        )
+
+        st.session_state["train_val_share"] = st.slider(
+            "Anteil Prüfbilder", 0.15, 0.4,
+            st.session_state.get("train_val_share", 0.25), 0.05
+        )
+
+        st.session_state["train_unfreeze"] = st.checkbox(
+            "Obere Schichten mitlösen",
+            value=st.session_state.get("train_unfreeze", True)
+        )
 
     st.divider()
 
@@ -733,8 +719,7 @@ def get_embedder(path_string):
         embedder = tf.keras.Model(inputs, output)
 
         embedder.predict(
-            np.zeros((1, 224, 224, 3), dtype=np.float32),
-            verbose=0
+            np.zeros((1, 224, 224, 3), dtype=np.float32), verbose=0
         )
 
         return "deep", embedder
@@ -773,8 +758,26 @@ def _read_label_file(path: Path):
     return labels
 
 
-@st.cache_data(show_spinner=False)
-def load_labels():
+def _load_renames():
+
+    if LABEL_RENAMES_PATH.exists():
+
+        try:
+            return json.loads(LABEL_RENAMES_PATH.read_text())
+        except Exception:
+            return {}
+
+    return {}
+
+
+def _save_renames(mapping):
+
+    LABEL_RENAMES_PATH.write_text(
+        json.dumps(mapping, ensure_ascii=False, indent=2)
+    )
+
+
+def _raw_labels():
 
     labels = _read_label_file(LABELS_PATH)
 
@@ -786,6 +789,28 @@ def load_labels():
     return labels
 
 
+@st.cache_data(show_spinner=False)
+def load_labels():
+
+    renames = _load_renames()
+
+    result = []
+
+    for label in _raw_labels():
+
+        name = renames.get(label, label)
+
+        if name not in result:
+            result.append(name)
+
+    return result
+
+
+def refresh_labels():
+
+    load_labels.clear()
+
+
 def add_extra_label(label: str):
 
     if label in load_labels():
@@ -794,7 +819,90 @@ def add_extra_label(label: str):
     with open(EXTRA_LABELS_PATH, "a", encoding="utf-8") as file:
         file.write(label + "\n")
 
-    load_labels.clear()
+    refresh_labels()
+
+
+def rename_label(old, new):
+
+    rows = load_feedback(include_deleted=True)
+
+    for row in rows:
+
+        if row["correct"] == old:
+            row["correct"] = new
+
+        if row["predicted"] == old:
+            row["predicted"] = new
+
+    rewrite_feedback(rows)
+
+    extras = _read_label_file(EXTRA_LABELS_PATH)
+
+    if old in extras:
+
+        extras[extras.index(old)] = new
+
+        EXTRA_LABELS_PATH.write_text("\n".join(extras) + "\n")
+
+    else:
+
+        mapping = _load_renames()
+        mapping[old] = new
+        _save_renames(mapping)
+
+    refresh_labels()
+
+
+def merge_label(source, target):
+
+    rows = load_feedback(include_deleted=True)
+
+    for row in rows:
+
+        if row["correct"] == source:
+            row["correct"] = target
+
+        if row["predicted"] == source:
+            row["predicted"] = source
+
+    rewrite_feedback(rows)
+
+    extras = _read_label_file(EXTRA_LABELS_PATH)
+
+    if source in extras:
+
+        extras.remove(source)
+
+        EXTRA_LABELS_PATH.write_text(
+            "\n".join(extras) + "\n" if extras else ""
+        )
+
+    else:
+
+        mapping = _load_renames()
+        mapping[source] = target
+        _save_renames(mapping)
+
+    refresh_labels()
+
+
+def remove_label(label):
+
+    extras = _read_label_file(EXTRA_LABELS_PATH)
+
+    if label in extras:
+
+        extras.remove(label)
+
+        EXTRA_LABELS_PATH.write_text(
+            "\n".join(extras) + "\n" if extras else ""
+        )
+
+        refresh_labels()
+
+        return True
+
+    return False
 
 
 # ==========================================
@@ -815,19 +923,19 @@ def image_dhash(image: Image.Image, size: int = 8) -> str:
 def hash_distance(hash_a: str, hash_b: str) -> int:
 
     try:
-        bytes_a = bytes.fromhex(hash_a)
-        bytes_b = bytes.fromhex(hash_b)
+        a = bytes.fromhex(hash_a)
+        b = bytes.fromhex(hash_b)
     except ValueError:
         return 999
 
-    return sum(bin(a ^ b).count("1") for a, b in zip(bytes_a, bytes_b))
+    return sum(bin(x ^ y).count("1") for x, y in zip(a, b))
 
 
 # ==========================================
 # FEEDBACK SPEICHER
 # ==========================================
 
-def load_feedback():
+def load_feedback(include_deleted=False):
 
     if not FEEDBACK_CSV.exists():
         return []
@@ -844,6 +952,10 @@ def load_feedback():
             if not (FEEDBACK_IMAGES_DIR / row.get("image_file", "")).exists():
                 continue
 
+            if not include_deleted and row.get("deleted") == "1":
+                continue
+
+            row.setdefault("deleted", "0")
             rows.append(row)
 
     return rows
@@ -857,6 +969,10 @@ def rewrite_feedback(rows):
         writer.writeheader()
 
         for row in rows:
+
+            for field in FEEDBACK_FIELDS:
+                row.setdefault(field, "")
+
             writer.writerow(row)
 
 
@@ -874,9 +990,33 @@ def append_feedback(row: dict):
         writer.writerow(row)
 
 
-def delete_feedback(feedback_id: str):
+def soft_delete_feedback(feedback_id):
 
-    rows = load_feedback()
+    rows = load_feedback(include_deleted=True)
+
+    for row in rows:
+
+        if row["id"] == feedback_id:
+            row["deleted"] = "1"
+
+    rewrite_feedback(rows)
+
+
+def restore_feedback(feedback_id):
+
+    rows = load_feedback(include_deleted=True)
+
+    for row in rows:
+
+        if row["id"] == feedback_id:
+            row["deleted"] = "0"
+
+    rewrite_feedback(rows)
+
+
+def purge_feedback(feedback_id):
+
+    rows = load_feedback(include_deleted=True)
     keep = []
 
     for row in rows:
@@ -893,7 +1033,7 @@ def upsert_feedback(image, predicted, correct, confidence, source):
 
     image_hash = image_dhash(image)
 
-    rows = load_feedback()
+    rows = load_feedback(include_deleted=True)
 
     for row in rows:
 
@@ -904,6 +1044,7 @@ def upsert_feedback(image, predicted, correct, confidence, source):
             row["confidence"] = f"{confidence:.2f}"
             row["source"] = source
             row["timestamp"] = str(int(time.time()))
+            row["deleted"] = "0"
 
             rewrite_feedback(rows)
 
@@ -923,9 +1064,47 @@ def upsert_feedback(image, predicted, correct, confidence, source):
         "confidence": f"{confidence:.2f}",
         "hash": image_hash,
         "source": source,
+        "deleted": "0",
     })
 
     return feedback_id, False
+
+
+# ==========================================
+# GALERIE-INDEX
+# ==========================================
+
+def load_saved_index():
+
+    if SAVED_INDEX_PATH.exists():
+
+        try:
+            return json.loads(SAVED_INDEX_PATH.read_text())
+        except Exception:
+            return {}
+
+    return {}
+
+
+def save_saved_index(index):
+
+    SAVED_INDEX_PATH.write_text(
+        json.dumps(index, ensure_ascii=False, indent=2)
+    )
+
+
+def register_saved(filename, label, confidence, image_hash):
+
+    index = load_saved_index()
+
+    index[filename] = {
+        "label": label,
+        "confidence": round(float(confidence), 2),
+        "hash": image_hash,
+        "timestamp": int(time.time()),
+    }
+
+    save_saved_index(index)
 
 
 # ==========================================
@@ -934,9 +1113,18 @@ def upsert_feedback(image, predicted, correct, confidence, source):
 
 def preprocess(image: Image.Image):
 
-    resized = image.convert("RGB").resize(IMAGE_SIZE)
+    image = ImageOps.exif_transpose(image).convert("RGB")
 
-    array = np.asarray(resized, dtype=np.float32)
+    width, height = image.size
+    side = min(width, height)
+
+    left = (width - side) // 2
+    top = (height - side) // 2
+
+    image = image.crop((left, top, left + side, top + side))
+    image = image.resize(IMAGE_SIZE, Image.BICUBIC)
+
+    array = np.asarray(image, dtype=np.float32)
 
     array = (array / 127.5) - 1.0
 
@@ -968,8 +1156,7 @@ def fit_to_labels(scores, label_count):
     if len(scores) < label_count:
 
         return np.concatenate([
-            scores,
-            np.zeros(label_count - len(scores), dtype=np.float32)
+            scores, np.zeros(label_count - len(scores), dtype=np.float32)
         ])
 
     return scores[:label_count]
@@ -1038,10 +1225,18 @@ def lookup_correction(image, embedder_kind, embedder, feedback, threshold):
                 best_dupe = (distance, row)
 
     if best_dupe is not None:
+
+        row = best_dupe[1]
+
         return {
             "type": "dupe",
-            "label": best_dupe[1]["correct"],
+            "label": row["correct"],
             "similarity": 1.0,
+            "neighbors": [{
+                "file": row["image_file"],
+                "label": row["correct"],
+                "similarity": 1.0,
+            }],
         }
 
     query = embed_image(image, embedder_kind, embedder)
@@ -1099,6 +1294,14 @@ def lookup_correction(image, embedder_kind, embedder, feedback, threshold):
         "type": "knn",
         "label": winner,
         "similarity": winner_similarity,
+        "neighbors": [
+            {
+                "file": row["image_file"],
+                "label": row["correct"],
+                "similarity": similarity,
+            }
+            for similarity, row in top[:3]
+        ],
     }
 
 
@@ -1106,7 +1309,7 @@ def lookup_correction(image, embedder_kind, embedder, feedback, threshold):
 # TRAINING
 # ==========================================
 
-def augment(image: Image.Image, count: int = 8):
+def augment(image: Image.Image, count: int):
 
     variants = [image]
 
@@ -1148,9 +1351,60 @@ def augment(image: Image.Image, count: int = 8):
     return variants
 
 
-def finetune(all_labels, feedback, epochs=14):
+def evaluate(model, samples, labels, label_count):
+
+    if not samples:
+        return 0.0
+
+    hits = 0
+
+    for image, target_index in samples:
+
+        scores = model.predict(preprocess(image), verbose=0)[0]
+
+        scores = fit_to_labels(
+            np.asarray(scores, dtype=np.float32), label_count
+        )
+
+        if int(np.argmax(scores)) == target_index:
+            hits += 1
+
+    return hits / len(samples)
+
+
+def finetune(all_labels, feedback, epochs, lr, aug_count, val_share, unfreeze):
 
     labels = list(all_labels)
+
+    entries = [row for row in feedback if row["correct"] in labels]
+
+    if len(entries) < MIN_FEEDBACK:
+        raise ValueError(
+            f"Mindestens {MIN_FEEDBACK} Korrekturen nötig."
+        )
+
+    random.shuffle(entries)
+
+    val_size = max(1, int(round(len(entries) * val_share)))
+    val_rows = entries[:val_size]
+    train_rows = entries[val_size:]
+
+    if not train_rows:
+        train_rows = val_rows
+        val_rows = []
+
+    val_samples = []
+
+    for row in val_rows:
+
+        try:
+            image = Image.open(
+                FEEDBACK_IMAGES_DIR / row["image_file"]
+            ).convert("RGB")
+        except Exception:
+            continue
+
+        val_samples.append((image, labels.index(row["correct"])))
 
     base_model = tf.keras.models.load_model(str(MODEL_PATH), compile=False)
 
@@ -1167,17 +1421,14 @@ def finetune(all_labels, feedback, epochs=14):
     model = tf.keras.Model(inputs, output)
 
     model.compile(
-        optimizer=tf.keras.optimizers.Adam(1e-3),
+        optimizer=tf.keras.optimizers.Adam(lr),
         loss="sparse_categorical_crossentropy",
         metrics=["accuracy"],
     )
 
     images, targets = [], []
 
-    for row in feedback:
-
-        if row["correct"] not in labels:
-            continue
+    for row in train_rows:
 
         target = labels.index(row["correct"])
 
@@ -1188,7 +1439,7 @@ def finetune(all_labels, feedback, epochs=14):
         except Exception:
             continue
 
-        for variant in augment(original):
+        for variant in augment(original, aug_count):
             images.append(preprocess(variant)[0])
             targets.append(target)
 
@@ -1198,16 +1449,38 @@ def finetune(all_labels, feedback, epochs=14):
     x_train = np.stack(images).astype(np.float32)
     y_train = np.array(targets, dtype=np.int32)
 
+    counts = Counter(targets)
+
+    class_weight = {
+        index: len(targets) / (len(counts) * count)
+        for index, count in counts.items()
+    }
+
+    callbacks = []
+
+    if val_samples:
+
+        callbacks.append(tf.keras.callbacks.EarlyStopping(
+            monitor="val_loss",
+            patience=3,
+            restore_best_weights=True,
+        ))
+
     history = model.fit(
-        x_train, y_train,
+        x_train,
+        y_train,
         epochs=epochs,
         batch_size=min(8, max(2, len(x_train))),
+        class_weight=class_weight,
+        validation_data=(
+            np.stack([preprocess(img)[0] for img, _ in val_samples]),
+            np.array([target for _, target in val_samples])
+        ) if val_samples else None,
+        callbacks=callbacks,
         verbose=0,
     )
 
-    accuracy = float(history.history["accuracy"][-1])
-
-    if len(feedback) >= 8:
+    if unfreeze and len(train_rows) >= 8:
 
         unfrozen = 0
 
@@ -1223,33 +1496,47 @@ def finetune(all_labels, feedback, epochs=14):
             unfrozen += 1
 
         model.compile(
-            optimizer=tf.keras.optimizers.Adam(1e-5),
+            optimizer=tf.keras.optimizers.Adam(lr / 100),
             loss="sparse_categorical_crossentropy",
             metrics=["accuracy"],
         )
 
-        history = model.fit(
-            x_train, y_train,
+        model.fit(
+            x_train,
+            y_train,
             epochs=4,
             batch_size=min(8, max(2, len(x_train))),
+            class_weight=class_weight,
             verbose=0,
         )
 
-        accuracy = float(history.history["accuracy"][-1])
+    train_accuracy = float(history.history["accuracy"][-1])
+    val_after = evaluate(model, val_samples, labels, len(labels))
+
+    original = tf.keras.models.load_model(str(MODEL_PATH), compile=False)
+    val_before = evaluate(original, val_samples, labels, len(labels))
 
     model.save(MODEL_LEARNED_PATH)
 
     TRAINING_STATS_PATH.write_text(json.dumps({
-        "accuracy": accuracy,
+        "train_accuracy": train_accuracy,
+        "val_after": val_after,
+        "val_before": val_before,
+        "val_count": len(val_samples),
         "samples": len(feedback),
-        "augmented": len(x_train),
         "classes": len(labels),
         "timestamp": int(time.time()),
     }))
 
     st.cache_resource.clear()
 
-    return accuracy, len(x_train)
+    return {
+        "train_accuracy": train_accuracy,
+        "val_after": val_after,
+        "val_before": val_before,
+        "val_count": len(val_samples),
+        "train_count": len(x_train),
+    }
 
 
 # ==========================================
@@ -1301,425 +1588,572 @@ elif not labels_ready:
 # HAUPTBEREICH
 # ==========================================
 
-left, right = st.columns([1.05, 1.35], gap="large")
+tab_single, tab_batch = st.tabs(["Einzelbild", f"Stapel (max. {MAX_BATCH})"])
 
 
-with left:
+with tab_single:
 
-    st.html("""
-    <div class="panel">
-        <div class="panel-title">01 / BILDEINGABE</div>
-    </div>
-    """)
+    left, right = st.columns([1.05, 1.35], gap="large")
 
-    st.write(
-        "Lade ein Bild hoch, das von deinem "
-        "trainierten KI-Modell analysiert werden soll."
-    )
+    with left:
 
-    uploaded_file = st.file_uploader(
-        "Bild auswählen",
-        type=["jpg", "jpeg", "png", "webp"],
-        label_visibility="collapsed"
-    )
+        st.html("""
+        <div class="panel">
+            <div class="panel-title">01 / BILDEINGABE</div>
+        </div>
+        """)
 
-    st.html("""
-    <p class="small-note">
-        Unterstützte Formate: JPG, JPEG, PNG, WEBP
-    </p>
-    """)
-
-
-with right:
-
-    st.html("""
-    <div class="panel">
-        <div class="panel-title">02 / ANALYSEERGEBNIS</div>
-    </div>
-    """)
-
-    if uploaded_file is None:
-
-        st.info(
-            "Lade links ein Bild hoch und starte danach die Analyse."
+        st.write(
+            "Lade ein Bild hoch, das von deinem "
+            "trainierten KI-Modell analysiert werden soll."
         )
 
-    elif not (model_ready and labels_ready):
+        uploaded_file = st.file_uploader(
+            "Bild auswählen",
+            type=["jpg", "jpeg", "png", "webp"],
+            label_visibility="collapsed"
+        )
 
-        st.info("Dateien unvollständig – siehe Hinweis oben.")
+        st.html("""
+        <p class="small-note">
+            Unterstützte Formate: JPG, JPEG, PNG, WEBP
+        </p>
+        """)
 
-    else:
+    with right:
 
-        image = Image.open(uploaded_file).convert("RGB")
+        st.html("""
+        <div class="panel">
+            <div class="panel-title">02 / ANALYSEERGEBNIS</div>
+        </div>
+        """)
 
-        image_hash = image_dhash(image)
+        if uploaded_file is None:
 
-        state_key = f"fb_{image_hash}"
-        scores_key = state_key + "_scores"
-        phase_key = state_key + "_phase"
-        corr_key = state_key + "_corr"
-        error_key = state_key + "_error"
+            st.info("Lade links ein Bild hoch und starte die Analyse.")
 
-        auto_analyze = st.session_state.get("auto_analyze", False)
+        elif not (model_ready and labels_ready):
 
-        if phase_key not in st.session_state:
+            st.info("Dateien unvollständig – siehe Hinweis oben.")
 
-            st.session_state[phase_key] = (
-                "scan" if auto_analyze and scores_key not in st.session_state
-                else "idle"
-            )
+        else:
 
-        scanning = st.session_state.get(phase_key) == "scan"
+            image = load_upright(uploaded_file.getvalue())
 
-        control_a, control_b = st.columns(2)
+            image_hash = image_dhash(image)
 
-        if control_a.button("🔍 Bild analysieren", use_container_width=True):
+            state_key = f"fb_{image_hash}"
+            scores_key = state_key + "_scores"
+            phase_key = state_key + "_phase"
+            corr_key = state_key + "_corr"
+            error_key = state_key + "_error"
 
-            st.session_state.pop(scores_key, None)
-            st.session_state.pop(corr_key, None)
-            st.session_state.pop(error_key, None)
-            st.session_state[phase_key] = "scan"
-            st.rerun()
+            auto_analyze = st.session_state.get("auto_analyze", False)
 
-        if control_b.button("📥 Bild speichern", use_container_width=True):
+            if phase_key not in st.session_state:
 
-            extension = Path(uploaded_file.name).suffix.lower()
+                st.session_state[phase_key] = (
+                    "scan" if auto_analyze and scores_key not in st.session_state
+                    else "idle"
+                )
 
-            if extension not in [".jpg", ".jpeg", ".png", ".webp"]:
-                extension = ".jpg"
+            scanning = st.session_state.get(phase_key) == "scan"
 
-            filename = f"image_{uuid.uuid4().hex[:10]}{extension}"
+            control_a, control_b = st.columns(2)
 
-            (SAVED_IMAGES_DIR / filename).write_bytes(
-                uploaded_file.getvalue()
-            )
+            if control_a.button("🔍 Bild analysieren", use_container_width=True):
 
-            st.toast(f"Gespeichert: {filename}")
+                st.session_state.pop(scores_key, None)
+                st.session_state.pop(corr_key, None)
+                st.session_state.pop(error_key, None)
+                st.session_state[phase_key] = "scan"
+                st.rerun()
 
-        # -------- Analysephase --------
+            if control_b.button("📥 Bild speichern", use_container_width=True):
 
-        if scanning:
+                extension = Path(uploaded_file.name).suffix.lower()
 
-            try:
+                if extension not in [".jpg", ".jpeg", ".png", ".webp"]:
+                    extension = ".jpg"
+
+                filename = f"image_{uuid.uuid4().hex[:10]}{extension}"
+
+                (SAVED_IMAGES_DIR / filename).write_bytes(
+                    uploaded_file.getvalue()
+                )
+
+                register_saved(filename, "—", 0.0, image_hash)
+
+                st.toast(f"Gespeichert: {filename}")
+
+            if scanning:
+
+                try:
+
+                    labels = load_labels()
+
+                    scores = predict_scores(
+                        image, load_model(str(active_model_path())), labels
+                    )
+
+                    try:
+                        embedder_kind, embedder = get_embedder(
+                            str(active_model_path())
+                        )
+                    except Exception:
+                        embedder_kind, embedder = "pixel", None
+
+                    correction = lookup_correction(
+                        image,
+                        embedder_kind,
+                        embedder,
+                        load_feedback(),
+                        st.session_state.get("learn_threshold", 0.88)
+                    )
+
+                    st.session_state[scores_key] = scores.tolist()
+                    st.session_state[corr_key] = correction
+                    st.session_state[phase_key] = "done"
+                    st.session_state.pop(error_key, None)
+
+                except Exception as error:
+
+                    st.session_state[phase_key] = "done"
+                    st.session_state[error_key] = str(error)
+
+                st.rerun()
+
+            scores = None
+
+            if scores_key in st.session_state:
+
+                scores = np.array(
+                    st.session_state[scores_key], dtype=np.float32
+                )
+
+            final_label = None
+            final_confidence = 0.0
+            model_label = None
+            model_confidence = 0.0
+            learned_note = None
+            neighbors = []
+
+            if scores is not None and not scanning:
 
                 labels = load_labels()
 
-                scores = predict_scores(
-                    image, load_model(str(active_model_path())), labels
-                )
+                scores = fit_to_labels(scores, len(labels))
 
-                try:
-                    embedder_kind, embedder = get_embedder(
-                        str(active_model_path())
-                    )
-                except Exception:
-                    embedder_kind, embedder = "pixel", None
+                model_index = int(np.argmax(scores))
+                model_label = labels[model_index]
+                model_confidence = float(scores[model_index]) * 100
 
-                correction = lookup_correction(
-                    image,
-                    embedder_kind,
-                    embedder,
-                    load_feedback(),
-                    st.session_state.get("learn_threshold", 0.88)
-                )
+                final_label = model_label
+                final_confidence = model_confidence
 
-                st.session_state[scores_key] = scores.tolist()
-                st.session_state[corr_key] = correction
-                st.session_state[phase_key] = "done"
-                st.session_state.pop(error_key, None)
+                correction = st.session_state.get(corr_key)
 
-            except Exception as error:
+                if correction is not None:
 
-                st.session_state[phase_key] = "done"
-                st.session_state[error_key] = str(error)
+                    neighbors = correction.get("neighbors", [])
 
-            st.rerun()
+                    if correction["type"] == "dupe":
+                        final_label = correction["label"]
+                        final_confidence = 100.0
+                        learned_note = "dieses Bild wurde bereits korrigiert"
 
-        scores = None
-
-        if scores_key in st.session_state:
-
-            scores = np.array(
-                st.session_state[scores_key], dtype=np.float32
-            )
-
-        # -------- Rahmen --------
-
-        final_label = None
-        final_confidence = 0.0
-        model_label = None
-        model_confidence = 0.0
-        learned_note = None
-
-        if scores is not None and not scanning:
-
-            labels = load_labels()
-
-            scores = fit_to_labels(scores, len(labels))
-
-            model_index = int(np.argmax(scores))
-            model_label = labels[model_index]
-            model_confidence = float(scores[model_index]) * 100
-
-            final_label = model_label
-            final_confidence = model_confidence
-
-            correction = st.session_state.get(corr_key)
-
-            if correction is not None:
-
-                if correction["type"] == "dupe":
-                    final_label = correction["label"]
-                    final_confidence = 100.0
-                    learned_note = "dieses Bild wurde bereits korrigiert"
-
-                elif correction["label"] != model_label:
-                    final_label = correction["label"]
-                    final_confidence = correction["similarity"] * 100
-                    learned_note = (
-                        f"ähnliches Bild gelernt · "
-                        f"Ähnlichkeit {correction['similarity'] * 100:.0f}%"
-                    )
-
-        frame_html = ['<div class="frame">']
-        frame_html.append(f'<img src="{image_to_data_uri(image)}" alt="">')
-        frame_html.append('<div class="corner tl"></div><div class="corner tr"></div>')
-        frame_html.append('<div class="corner bl"></div><div class="corner br"></div>')
-        frame_html.append('<div class="crosshair"></div>')
-
-        if scanning:
-            frame_html.append('<div class="scanline"></div>')
-
-        if final_label and not scanning:
-            frame_html.append(
-                f'<div class="chip">{final_label} · '
-                f'{final_confidence:.0f}%</div>'
-            )
-
-        frame_html.append('</div>')
-
-        st.html("".join(frame_html))
-
-        if error_key in st.session_state:
-
-            st.error(
-                f"Das Modell konnte nicht ausgeführt werden: "
-                f"{st.session_state[error_key]}"
-            )
-
-        elif scanning:
-
-            st.caption("Analyse läuft ...")
-
-        elif scores is None:
-
-            st.info("Bereit – klicke auf „Bild analysieren“.")
-
-        if final_label and error_key not in st.session_state:
-
-            conf_class = confidence_class(final_confidence)
-
-            if learned_note:
-
-                st.html(
-                    '<span class="badge-learned">'
-                    'AUS DEINER KORREKTUR GELERNT</span>'
-                )
-
-            elif final_confidence < 40:
-
-                st.html(
-                    '<span class="badge-low">'
-                    'UNSICHER · BITTE PRÜFEN</span>'
-                )
-
-            else:
-
-                st.html(
-                    '<span class="badge-confirm">'
-                    'VORHERSAGE DES MODELLS</span>'
-                )
-
-            st.html("""
-            <div class="metric-label">WAHRSCHEINLICHSTE KLASSE</div>
-            """)
-
-            st.html(f"""
-            <div class="prediction {conf_class}">{final_label}</div>
-
-            <p class="small-note">
-                Konfidenz:
-                <b class="{conf_class}">{final_confidence:.1f}%</b>
-                {f"· {learned_note}" if learned_note else ""}
-            </p>
-            """)
-
-            if final_confidence < 40 and not learned_note:
-
-                st.html("""
-                <p class="small-note">
-                    Das Modell ist sich kaum sicher. Korrigiere das Ergebnis,
-                    damit die Erinnerung greift.
-                </p>
-                """)
-
-            if learned_note and model_label and model_label != final_label:
-
-                st.html(f"""
-                <p class="small-note">
-                    Das Modell selbst sagte:
-                    <b>{model_label}</b> ({model_confidence:.1f}%)
-                </p>
-                """)
-
-            st.divider()
-
-            st.markdown("**War diese Vorhersage richtig?**")
-
-            saved_key = state_key + "_saved"
-            wrong_key = state_key + "_wrong"
-
-            if st.session_state.get(saved_key):
-
-                st.success(
-                    f"Danke! Gespeichert als: {st.session_state[saved_key]}"
-                )
-
-                if st.button("Weiteres Feedback geben"):
-
-                    st.session_state.pop(saved_key, None)
-                    st.session_state.pop(wrong_key, None)
-                    st.rerun()
-
-            else:
-
-                col_yes, col_no = st.columns(2)
-
-                if col_yes.button("✅ War richtig", use_container_width=True):
-
-                    _, updated = upsert_feedback(
-                        image, final_label, final_label,
-                        final_confidence, "bestaetigt"
-                    )
-
-                    st.session_state[saved_key] = final_label
-                    st.session_state.pop(wrong_key, None)
-
-                    st.toast(
-                        "Korrektur aktualisiert" if updated
-                        else "Bestätigung gespeichert"
-                    )
-
-                    st.rerun()
-
-                if col_no.button("❌ War falsch", use_container_width=True):
-
-                    st.session_state[wrong_key] = True
-                    st.rerun()
-
-                if st.session_state.get(wrong_key):
-
-                    options = labels + ["➕ Neue Kategorie anlegen"]
-
-                    default_index = (
-                        options.index(final_label)
-                        if final_label in options else 0
-                    )
-
-                    choice = st.selectbox(
-                        "In welche Kategorie gehört das Bild wirklich?",
-                        options=options,
-                        index=default_index
-                    )
-
-                    new_label = ""
-
-                    if choice == "➕ Neue Kategorie anlegen":
-
-                        new_label = st.text_input(
-                            "Name der neuen Kategorie",
-                            placeholder="z. B. Panzer"
+                    elif correction["label"] != model_label:
+                        final_label = correction["label"]
+                        final_confidence = correction["similarity"] * 100
+                        learned_note = (
+                            f"ähnliches Bild gelernt · "
+                            f"Ähnlichkeit {correction['similarity'] * 100:.0f}%"
                         )
 
-                    target_label = (
-                        new_label.strip()
-                        if choice == "➕ Neue Kategorie anlegen"
-                        else choice
+            frame_html = ['<div class="frame">']
+            frame_html.append(f'<img src="{image_to_data_uri(image)}" alt="">')
+            frame_html.append('<div class="corner tl"></div><div class="corner tr"></div>')
+            frame_html.append('<div class="corner bl"></div><div class="corner br"></div>')
+            frame_html.append('<div class="crosshair"></div>')
+
+            if scanning:
+                frame_html.append('<div class="scanline"></div>')
+
+            if final_label and not scanning:
+                frame_html.append(
+                    f'<div class="chip">{final_label} · '
+                    f'{final_confidence:.0f}%</div>'
+                )
+
+            frame_html.append('</div>')
+
+            st.html("".join(frame_html))
+
+            if error_key in st.session_state:
+
+                st.error(
+                    f"Das Modell konnte nicht ausgeführt werden: "
+                    f"{st.session_state[error_key]}"
+                )
+
+            elif scanning:
+
+                st.caption("Analyse läuft ...")
+
+            elif scores is None:
+
+                st.info("Bereit – klicke auf „Bild analysieren“.")
+
+            if final_label and error_key not in st.session_state:
+
+                conf_class = confidence_class(final_confidence)
+
+                if learned_note:
+
+                    st.html(
+                        '<span class="badge-learned">'
+                        'AUS DEINER KORREKTUR GELERNT</span>'
                     )
 
-                    if st.button(
-                        "💾 Korrektur speichern und KI beibringen",
-                        use_container_width=True
-                    ):
+                elif final_confidence < 40:
 
-                        if not target_label:
+                    st.html(
+                        '<span class="badge-low">'
+                        'UNSICHER · BITTE PRÜFEN</span>'
+                    )
 
-                            st.warning("Bitte einen Kategorienamen eingeben.")
+                else:
 
-                        else:
+                    st.html(
+                        '<span class="badge-confirm">'
+                        'VORHERSAGE DES MODELLS</span>'
+                    )
 
-                            add_extra_label(target_label)
+                st.html("""
+                <div class="metric-label">WAHRSCHEINLICHSTE KLASSE</div>
+                """)
+
+                st.html(f"""
+                <div class="prediction {conf_class}">{final_label}</div>
+
+                <p class="small-note">
+                    Konfidenz:
+                    <b class="{conf_class}">{final_confidence:.1f}%</b>
+                    {f"· {learned_note}" if learned_note else ""}
+                </p>
+                """)
+
+                if neighbors:
+
+                    cards = "".join(
+                        f'<div class="neighbor">'
+                        f'<img src="{image_to_data_uri(Image.open(FEEDBACK_IMAGES_DIR / n["file"]).convert("RGB"))}" alt="">'
+                        f'<span>{n["label"]} · {n["similarity"] * 100:.0f}%</span>'
+                        f'</div>'
+                        for n in neighbors
+                        if (FEEDBACK_IMAGES_DIR / n["file"]).exists()
+                    )
+
+                    if cards:
+                        st.html(f'<div class="neighbor-row">{cards}</div>')
+
+                if final_confidence < 40 and not learned_note:
+
+                    st.html("""
+                    <p class="small-note">
+                        Das Modell ist sich kaum sicher. Korrigiere das Ergebnis,
+                        damit die Erinnerung greift.
+                    </p>
+                    """)
+
+                if learned_note and model_label and model_label != final_label:
+
+                    st.html(f"""
+                    <p class="small-note">
+                        Das Modell selbst sagte:
+                        <b>{model_label}</b> ({model_confidence:.1f}%)
+                    </p>
+                    """)
+
+                st.divider()
+
+                st.markdown("**War diese Vorhersage richtig?**")
+
+                saved_key = state_key + "_saved"
+                wrong_key = state_key + "_wrong"
+
+                if st.session_state.get(saved_key):
+
+                    st.success(
+                        f"Danke! Gespeichert als: {st.session_state[saved_key]}"
+                    )
+
+                    if st.button("Weiteres Feedback geben"):
+
+                        st.session_state.pop(saved_key, None)
+                        st.session_state.pop(wrong_key, None)
+                        st.rerun()
+
+                else:
+
+                    top_indices = np.argsort(scores)[::-1][:3]
+
+                    quick_cols = st.columns(3)
+
+                    for position, index in enumerate(top_indices):
+
+                        label = labels[index]
+
+                        if quick_cols[position].button(
+                            label,
+                            key=f"quick_{image_hash}_{index}",
+                            use_container_width=True,
+                            help="Direkt als richtige Klasse übernehmen"
+                        ):
 
                             _, updated = upsert_feedback(
-                                image, final_label, target_label,
-                                final_confidence, "korrigiert"
+                                image, final_label, label,
+                                final_confidence, "schnellwahl"
                             )
 
-                            # Neu analysieren, damit die Korrektur
-                            # sofort sichtbar wird
                             st.session_state.pop(scores_key, None)
                             st.session_state.pop(corr_key, None)
                             st.session_state[phase_key] = "scan"
-
-                            st.session_state[saved_key] = target_label
+                            st.session_state[saved_key] = label
                             st.session_state.pop(wrong_key, None)
 
                             st.toast(
                                 "Korrektur aktualisiert" if updated
-                                else "Korrektur gespeichert"
+                                else f"Gespeichert: {label}"
                             )
 
                             st.rerun()
 
-            st.divider()
+                    col_yes, col_no, col_unsure = st.columns(3)
 
-            st.markdown("**Wahrscheinlichkeiten aller Klassen**")
+                    if col_yes.button("✅ Richtig", use_container_width=True):
 
-            order = np.argsort(scores)[::-1]
+                        _, updated = upsert_feedback(
+                            image, final_label, final_label,
+                            final_confidence, "bestaetigt"
+                        )
 
-            shown = 0
+                        st.session_state[saved_key] = final_label
+                        st.session_state.pop(wrong_key, None)
 
-            for index in order:
+                        st.toast(
+                            "Korrektur aktualisiert" if updated
+                            else "Bestätigung gespeichert"
+                        )
 
-                if scores[index] <= 0.0005 or shown >= 8:
-                    continue
+                        st.rerun()
 
-                shown += 1
+                    if col_no.button("❌ Falsch", use_container_width=True):
 
-                percentage = float(scores[index]) * 100
+                        st.session_state[wrong_key] = True
+                        st.rerun()
 
-                st.html(f"""
-                <div class="bar-row">
-                    <div class="bar-head">
-                        <span>{labels[index]}</span>
-                        <span class="bar-value">{percentage:.1f}%</span>
-                    </div>
-                    <div class="bar-track">
-                        <div class="bar-fill"
-                             style="width:{max(percentage, 0.6):.1f}%;
-                                    background:{confidence_color(percentage)}">
+                    if col_unsure.button("❔ Unsicher", use_container_width=True):
+
+                        upsert_feedback(
+                            image, final_label, final_label,
+                            final_confidence, "unsicher"
+                        )
+
+                        st.session_state[saved_key] = final_label
+                        st.session_state.pop(wrong_key, None)
+
+                        st.toast("Als unsicher markiert")
+                        st.rerun()
+
+                    if st.session_state.get(wrong_key):
+
+                        options = labels + ["➕ Neue Kategorie anlegen"]
+
+                        default_index = (
+                            options.index(final_label)
+                            if final_label in options else 0
+                        )
+
+                        choice = st.selectbox(
+                            "In welche Kategorie gehört das Bild wirklich?",
+                            options=options,
+                            index=default_index
+                        )
+
+                        new_label = ""
+
+                        if choice == "➕ Neue Kategorie anlegen":
+
+                            new_label = st.text_input(
+                                "Name der neuen Kategorie",
+                                placeholder="z. B. Panzer"
+                            )
+
+                        target_label = (
+                            new_label.strip()
+                            if choice == "➕ Neue Kategorie anlegen"
+                            else choice
+                        )
+
+                        if st.button(
+                            "💾 Korrektur speichern und KI beibringen",
+                            use_container_width=True
+                        ):
+
+                            if not target_label:
+
+                                st.warning("Bitte einen Kategorienamen eingeben.")
+
+                            else:
+
+                                add_extra_label(target_label)
+
+                                _, updated = upsert_feedback(
+                                    image, final_label, target_label,
+                                    final_confidence, "korrigiert"
+                                )
+
+                                st.session_state.pop(scores_key, None)
+                                st.session_state.pop(corr_key, None)
+                                st.session_state[phase_key] = "scan"
+                                st.session_state[saved_key] = target_label
+                                st.session_state.pop(wrong_key, None)
+
+                                st.toast(
+                                    "Korrektur aktualisiert" if updated
+                                    else "Korrektur gespeichert"
+                                )
+
+                                st.rerun()
+
+                st.divider()
+
+                st.markdown("**Wahrscheinlichkeiten aller Klassen**")
+
+                order = np.argsort(scores)[::-1]
+
+                shown = 0
+
+                for index in order:
+
+                    if scores[index] <= 0.0005 or shown >= 8:
+                        continue
+
+                    shown += 1
+
+                    percentage = float(scores[index]) * 100
+
+                    st.html(f"""
+                    <div class="bar-row">
+                        <div class="bar-head">
+                            <span>{labels[index]}</span>
+                            <span class="bar-value">{percentage:.1f}%</span>
+                        </div>
+                        <div class="bar-track">
+                            <div class="bar-fill"
+                                 style="width:{max(percentage, 0.6):.1f}%;
+                                        background:{confidence_color(percentage)}">
+                            </div>
                         </div>
                     </div>
-                </div>
-                """)
+                    """)
 
-            if len(labels) > shown:
+                if len(labels) > shown:
 
-                st.html(f"""
-                <p class="small-note">
-                    {len(labels) - shown} weitere Klassen unter 0,05 %
-                </p>
-                """)
+                    st.html(f"""
+                    <p class="small-note">
+                        {len(labels) - shown} weitere Klassen unter 0,05 %
+                    </p>
+                    """)
+
+
+with tab_batch:
+
+    st.html("""
+    <div class="panel">
+        <div class="panel-title">STAPELVERARBEITUNG</div>
+        <p class="small-note">
+            Mehrere Bilder auf einmal prüfen. Ergebnisse als Tabelle mit
+            CSV-Export, ohne dass Korrekturen geschrieben werden.
+        </p>
+    </div>
+    """)
+
+    batch_files = st.file_uploader(
+        "Bilder auswählen",
+        type=["jpg", "jpeg", "png", "webp"],
+        accept_multiple_files=True,
+        key="batch_uploader",
+        label_visibility="collapsed"
+    )
+
+    if batch_files and len(batch_files) > MAX_BATCH:
+
+        st.warning(
+            f"Es werden nur die ersten {MAX_BATCH} Bilder verarbeitet."
+        )
+
+    if batch_files and st.button("Alle analysieren", use_container_width=True):
+
+        if not (model_ready and labels_ready):
+
+            st.error("Dateien unvollständig – siehe Hinweis oben.")
+
+        else:
+
+            with st.spinner("Stapel wird verarbeitet ..."):
+
+                labels = load_labels()
+                model = load_model(str(active_model_path()))
+
+                rows = []
+
+                for batch_file in batch_files[:MAX_BATCH]:
+
+                    try:
+                        image = load_upright(batch_file.getvalue())
+
+                        scores = predict_scores(image, model, labels)
+
+                        index = int(np.argmax(scores))
+
+                        rows.append({
+                            "datei": batch_file.name,
+                            "klasse": labels[index],
+                            "konfidenz": round(float(scores[index]) * 100, 1),
+                        })
+
+                    except Exception:
+                        rows.append({
+                            "datei": batch_file.name,
+                            "klasse": "Fehler",
+                            "konfidenz": 0.0,
+                        })
+
+                st.session_state["batch_results"] = rows
+
+    batch_results = st.session_state.get("batch_results")
+
+    if batch_results:
+
+        st.dataframe(batch_results, use_container_width=True, hide_index=True)
+
+        csv_buffer = io.StringIO()
+
+        writer = csv.DictWriter(
+            csv_buffer, fieldnames=["datei", "klasse", "konfidenz"]
+        )
+        writer.writeheader()
+        writer.writerows(batch_results)
+
+        st.download_button(
+            "Ergebnisse als CSV herunterladen",
+            data=csv_buffer.getvalue().encode("utf-8"),
+            file_name="stapel_ergebnisse.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
 
 
 # ==========================================
@@ -1727,6 +2161,8 @@ with right:
 # ==========================================
 
 st.divider()
+
+index = load_saved_index()
 
 saved_images = sorted(
     [
@@ -1737,50 +2173,108 @@ saved_images = sorted(
     reverse=True
 )
 
-header_col, wipe_col = st.columns([3, 1])
+pruned = {
+    name: data for name, data in index.items()
+    if (SAVED_IMAGES_DIR / name).exists()
+}
 
-with header_col:
+if len(pruned) != len(index):
+    save_saved_index(pruned)
+    index = pruned
 
-    confirm_note = (
-        " · <b>Löschen bestätigen</b>"
-        if st.session_state.get("wipe_all") else ""
+hash_counts = Counter(
+    data.get("hash", "") for data in index.values() if data.get("hash")
+)
+
+bulk = set(st.session_state.get("bulk", set()))
+bulk &= {path.name for path in saved_images}
+
+st.html(f"""
+<div class="panel">
+    <div class="panel-title">03 / GESPEICHERTE BILDER</div>
+    <p class="small-note">
+        {len(saved_images)} Bilder im App-Speicher.
+        Zum Löschen zweimal auf 🗑️ klicken.
+    </p>
+</div>
+""")
+
+filter_col, sort_col, wipe_col = st.columns([2, 2, 1])
+
+known_labels = sorted({
+    data.get("label", "—") for data in index.values()
+} - {"—"})
+
+filter_label = filter_col.selectbox(
+    "Filter", ["Alle"] + known_labels, key="gallery_filter"
+)
+
+sort_mode = sort_col.selectbox(
+    "Sortierung",
+    ["Neueste", "Älteste", "Konfidenz absteigend", "Konfidenz aufsteigend"],
+    key="gallery_sort"
+)
+
+if wipe_col.button("Alle löschen", use_container_width=True):
+
+    if st.session_state.get("wipe_all"):
+
+        for path in saved_images:
+            path.unlink(missing_ok=True)
+
+        save_saved_index({})
+        st.session_state.pop("wipe_all", None)
+        st.session_state["bulk"] = set()
+        st.toast("Alle Bilder gelöscht")
+        st.rerun()
+
+    else:
+
+        st.session_state["wipe_all"] = True
+        st.toast("Erneut klicken zum Bestätigen")
+        st.rerun()
+
+visible = list(saved_images)
+
+if filter_label != "Alle":
+    visible = [
+        path for path in visible
+        if index.get(path.name, {}).get("label") == filter_label
+    ]
+
+if sort_mode == "Älteste":
+    visible = list(reversed(visible))
+
+elif sort_mode.startswith("Konfidenz"):
+    reverse = sort_mode.endswith("absteigend")
+    visible.sort(
+        key=lambda path: index.get(path.name, {}).get("confidence", 0),
+        reverse=reverse
     )
 
-    st.html(f"""
-    <div class="panel">
-        <div class="panel-title">03 / GESPEICHERTE BILDER</div>
-        <p class="small-note">
-            {len(saved_images)} Bilder im App-Speicher.
-            Zum Löschen zweimal auf 🗑️ klicken.{confirm_note}
-        </p>
-    </div>
-    """)
+if bulk:
 
-with wipe_col:
+    bulk_col_a, bulk_col_b = st.columns([3, 1])
 
-    if saved_images:
+    bulk_col_a.info(f"{len(bulk)} Bilder ausgewählt")
 
-        if st.button("Alle löschen", use_container_width=True):
+    if bulk_col_b.button("Auswahl löschen", use_container_width=True):
 
-            if st.session_state.get("wipe_all"):
+        for name in bulk:
 
-                for image_path in saved_images:
-                    image_path.unlink(missing_ok=True)
+            (SAVED_IMAGES_DIR / name).unlink(missing_ok=True)
 
-                st.session_state.pop("wipe_all", None)
-                st.toast("Alle Bilder gelöscht")
-                st.rerun()
+            index.pop(name, None)
 
-            else:
+        save_saved_index(index)
+        st.session_state["bulk"] = set()
+        st.toast(f"{len(bulk)} Bilder gelöscht")
+        st.rerun()
 
-                st.session_state["wipe_all"] = True
-                st.toast("Erneut klicken zum Bestätigen")
-                st.rerun()
-
-if not saved_images:
+if not visible:
 
     st.info(
-        "Noch keine Bilder gespeichert. Lade ein Bild hoch und "
+        "Keine Bilder für diese Auswahl. Lade ein Bild hoch und "
         "klicke auf „Bild speichern“."
     )
 
@@ -1788,16 +2282,39 @@ else:
 
     gallery_columns = st.columns(3)
 
-    for index, image_path in enumerate(saved_images):
+    for position, image_path in enumerate(visible):
 
-        with gallery_columns[index % 3]:
+        data = index.get(image_path.name, {})
+        duplicates = hash_counts.get(data.get("hash", ""), 0) > 1
+
+        with gallery_columns[position % 3]:
+
+            if duplicates:
+                st.html('<span class="dup-flag">DUPLIKAT</span>')
 
             try:
                 st.image(str(image_path), use_container_width=True)
             except Exception:
                 st.caption("Bild nicht lesbar")
 
-            st.caption(image_path.name)
+            st.caption(
+                f"{data.get('label', '—')} · "
+                f"{data.get('confidence', 0):.0f}% · {image_path.name}"
+            )
+
+            selected = st.checkbox(
+                "Auswählen",
+                value=image_path.name in bulk,
+                key=f"sel_{image_path.name}",
+                label_visibility="collapsed"
+            )
+
+            if selected:
+                bulk.add(image_path.name)
+            else:
+                bulk.discard(image_path.name)
+
+            st.session_state["bulk"] = bulk
 
             armed_key = f"cdel_{image_path.name}"
 
@@ -1811,7 +2328,11 @@ else:
 
                     image_path.unlink(missing_ok=True)
 
+                    index.pop(image_path.name, None)
+                    save_saved_index(index)
+
                     st.session_state.pop(armed_key, None)
+                    st.session_state["bulk"] = bulk - {image_path.name}
                     st.toast(f"{image_path.name} gelöscht")
                     st.rerun()
 
@@ -1831,9 +2352,9 @@ st.html("""
 <div class="zone-panel">
     <div class="panel-title">04 / KI MIT DEINEN KORREKTUREN TRAINIEREN</div>
     <p class="small-note">
-        Jede Korrektur wird sofort gespeichert. Gleiche und ähnliche Bilder
-        werden ab jetzt richtig erkannt. Mit „Modell nachtrainieren“ passt
-        sich zusätzlich der Klassifikator dauerhaft an.
+        Korrekturen wirken sofort über die Erinnerung. Das Training
+        verallgemeinert zusätzlich: Ein Teil der Korrekturen wird als
+        Prüfset abgezweigt und nicht trainiert.
     </p>
 </div>
 """)
@@ -1844,15 +2365,12 @@ if not feedback_rows:
 
     st.info(
         "Noch keine Korrekturen vorhanden. Analysiere ein Bild und "
-        "klicke auf „❌ War falsch“."
+        "klicke auf „❌ Falsch“."
     )
 
 else:
 
-    per_class = {}
-
-    for row in feedback_rows:
-        per_class[row["correct"]] = per_class.get(row["correct"], 0) + 1
+    per_class = Counter(row["correct"] for row in feedback_rows)
 
     st.html(f"""
     <div class="train-zone">
@@ -1885,12 +2403,33 @@ else:
     </p>
     """)
 
-    with st.expander("Verteilung der Korrekturen"):
+    last_training_ts = 0
 
-        for label, count in sorted(
-            per_class.items(), key=lambda item: item[1], reverse=True
-        ):
-            st.write(f"{label} — {count}")
+    if TRAINING_STATS_PATH.exists():
+
+        try:
+            last_training_ts = json.loads(
+                TRAINING_STATS_PATH.read_text()
+            ).get("timestamp", 0)
+        except Exception:
+            pass
+
+    cooldown_left = max(
+        0, TRAIN_COOLDOWN - int(time.time() - last_training_ts)
+    )
+
+    ready = len(feedback_rows) >= MIN_FEEDBACK and cooldown_left == 0
+
+    hint = []
+
+    if len(feedback_rows) < MIN_FEEDBACK:
+        hint.append(f"mindestens {MIN_FEEDBACK} Korrekturen nötig")
+
+    if cooldown_left:
+        hint.append(f"noch {cooldown_left} s Abklingzeit")
+
+    if hint:
+        st.caption("Training gesperrt: " + ", ".join(hint))
 
     train_col, export_col = st.columns(2)
 
@@ -1898,22 +2437,30 @@ else:
 
         if st.button(
             "🧠 Modell mit Korrekturen nachtrainieren",
-            use_container_width=True
+            use_container_width=True,
+            disabled=not ready
         ):
 
             with st.spinner("Modell wird trainiert ..."):
 
                 try:
 
-                    accuracy, sample_count = finetune(
-                        load_labels(), feedback_rows
+                    result = finetune(
+                        load_labels(),
+                        feedback_rows,
+                        st.session_state.get("train_epochs", 14),
+                        st.session_state.get("train_lr", 0.001),
+                        st.session_state.get("train_aug", 8),
+                        st.session_state.get("train_val_share", 0.25),
+                        st.session_state.get("train_unfreeze", True),
                     )
 
                     clear_prediction_cache()
                     st.cache_data.clear()
 
                     st.toast(
-                        f"Training fertig · Genauigkeit {accuracy * 100:.1f}%"
+                        f"Training fertig · Prüfgenauigkeit "
+                        f"{result['val_after'] * 100:.0f}%"
                     )
 
                     st.rerun()
@@ -1931,7 +2478,7 @@ else:
             if FEEDBACK_CSV.exists():
                 archive.write(FEEDBACK_CSV, "feedback.csv")
 
-            for row in feedback_rows:
+            for row in load_feedback(include_deleted=True):
 
                 path = FEEDBACK_IMAGES_DIR / row["image_file"]
 
@@ -1941,25 +2488,221 @@ else:
             if MODEL_LEARNED_PATH.exists():
                 archive.write(MODEL_LEARNED_PATH, "keras_model_learned.h5")
 
+            if EXTRA_LABELS_PATH.exists():
+                archive.write(EXTRA_LABELS_PATH, "labels_extra.txt")
+
+            if LABEL_RENAMES_PATH.exists():
+                archive.write(LABEL_RENAMES_PATH, "label_renames.json")
+
         st.download_button(
-            "📦 Korrekturen + Modell als ZIP sichern",
+            "📦 Alles als ZIP sichern",
             data=buffer.getvalue(),
             file_name="drone_vision_feedback.zip",
             mime="application/zip",
             use_container_width=True
         )
 
+    with st.expander("📥 Sicherung einspielen"):
+
+        import_file = st.file_uploader(
+            "ZIP aus einer früheren Sicherung",
+            type=["zip"],
+            key="import_zip"
+        )
+
+        if import_file and st.button("Sicherung einspielen"):
+
+            with zipfile.ZipFile(io.BytesIO(import_file.getvalue())) as archive:
+
+                imported = 0
+
+                for member in archive.namelist():
+
+                    if member.startswith("images/"):
+
+                        target = FEEDBACK_IMAGES_DIR / Path(member).name
+
+                        target.write_bytes(archive.read(member))
+
+                        imported += 1
+
+                    elif member == "feedback.csv":
+
+                        FEEDBACK_CSV.write_bytes(archive.read(member))
+
+                    elif member == "labels_extra.txt":
+
+                        EXTRA_LABELS_PATH.write_bytes(archive.read(member))
+
+                    elif member == "label_renames.json":
+
+                        LABEL_RENAMES_PATH.write_bytes(archive.read(member))
+
+                    elif member == "keras_model_learned.h5":
+
+                        MODEL_LEARNED_PATH.write_bytes(archive.read(member))
+
+            refresh_labels()
+            st.cache_resource.clear()
+            clear_prediction_cache()
+
+            st.toast(f"{imported} Bilder eingespielt")
+            st.rerun()
+
     if TRAINING_STATS_PATH.exists():
 
         stats = json.loads(TRAINING_STATS_PATH.read_text())
 
+        before = stats.get("val_before", 0) * 100
+        after = stats.get("val_after", 0) * 100
+        delta = after - before
+
+        st.html(f"""
+        <div class="train-zone">
+            <div>
+                <div class="train-metric-label">TRAININGS-GENAUIGKEIT</div>
+                <div class="train-metric-value">
+                    {stats.get("train_accuracy", 0) * 100:.0f}%
+                </div>
+            </div>
+            <div>
+                <div class="train-metric-label">VORHER (PRÜFSET)</div>
+                <div class="train-metric-value">{before:.0f}%</div>
+            </div>
+            <div>
+                <div class="train-metric-label">NACHHER (PRÜFSET)</div>
+                <div class="train-metric-value">
+                    {after:.0f}%
+                    <span style="font-size:14px;color:#c2b18a;">
+                        ({delta:+.0f})
+                    </span>
+                </div>
+            </div>
+        </div>
+        """)
+
         st.html(f"""
         <p class="small-note">
-            Letztes Training: {stats.get("samples", 0)} Korrekturen ·
-            Genauigkeit {stats.get("accuracy", 0) * 100:.1f}% ·
+            Prüfset: {stats.get("val_count", 0)} Bilder ·
+            {stats.get("samples", 0)} Korrekturen ·
             {stats.get("classes", 0)} Klassen
         </p>
         """)
+
+    with st.expander("Kategorien verwalten"):
+
+        labels_now = load_labels()
+
+        rename_target = st.selectbox(
+            "Kategorie", labels_now, key="cat_rename_src"
+        )
+
+        new_name = st.text_input("Neuer Name", key="cat_rename_new")
+
+        if st.button("Umbenennen"):
+
+            clean = new_name.strip()
+
+            if not clean:
+
+                st.warning("Bitte einen Namen eingeben.")
+
+            elif clean in labels_now:
+
+                st.warning("Name ist bereits vergeben.")
+
+            else:
+
+                rename_label(rename_target, clean)
+                st.toast(f"{rename_target} → {clean}")
+                st.rerun()
+
+        st.divider()
+
+        merge_src = st.selectbox("Zusammenführen von", labels_now, key="cat_merge_src")
+        merge_dst = st.selectbox("Zusammenführen in", labels_now, key="cat_merge_dst")
+
+        if st.button("Zusammenführen"):
+
+            if merge_src == merge_dst:
+
+                st.warning("Quelle und Ziel sind gleich.")
+
+            else:
+
+                merge_label(merge_src, merge_dst)
+                st.toast(f"{merge_src} → {merge_dst}")
+                st.rerun()
+
+        st.divider()
+
+        removable = [
+            label for label in labels_now
+            if label in _read_label_file(EXTRA_LABELS_PATH)
+        ]
+
+        if removable:
+
+            remove_target = st.selectbox(
+                "Eigene Kategorie entfernen", removable, key="cat_remove"
+            )
+
+            if st.button("Entfernen"):
+
+                if remove_label(remove_target):
+                    st.toast(f"{remove_target} entfernt")
+                    st.rerun()
+
+        else:
+
+            st.caption("Nur selbst angelegte Kategorien sind entfernbar.")
+
+    with st.expander("Verteilung der Korrekturen"):
+
+        for label, count in per_class.most_common():
+            st.write(f"{label} — {count}")
+
+    with st.expander(f"Papierkorb ({len(load_feedback(include_deleted=True)) - len(feedback_rows)})"):
+
+        deleted_rows = [
+            row for row in load_feedback(include_deleted=True)
+            if row.get("deleted") == "1"
+        ]
+
+        if not deleted_rows:
+
+            st.caption("Leer.")
+
+        for row in reversed(deleted_rows[-40:]):
+
+            row_col, info_col, act_col = st.columns([1, 3, 2])
+
+            with row_col:
+
+                path = FEEDBACK_IMAGES_DIR / row["image_file"]
+
+                if path.exists():
+                    st.image(str(path), use_container_width=True)
+
+            with info_col:
+
+                st.write(f"**{row['correct']}**")
+                st.caption(f"vorher: {row['predicted']}")
+
+            with act_col:
+
+                if st.button("Wiederherstellen", key=f"res_{row['id']}"):
+
+                    restore_feedback(row["id"])
+                    clear_prediction_cache()
+                    st.toast("Wiederhergestellt")
+                    st.rerun()
+
+                if st.button("Endgültig löschen", key=f"purge_{row['id']}"):
+
+                    purge_feedback(row["id"])
+                    st.toast("Endgültig gelöscht")
+                    st.rerun()
 
     with st.expander("Korrekturen ansehen und löschen"):
 
@@ -1977,32 +2720,29 @@ else:
             with info_col:
 
                 st.write(f"**{row['correct']}**")
-
-                st.html(f"""
-                <p class="small-note">
-                    vorher: {row["predicted"]} · {row["source"]}
-                </p>
-                """)
+                st.caption(f"vorher: {row['predicted']} · {row['source']}")
 
             with del_col:
 
                 if st.button("🗑️", key=f"del_{row['id']}"):
 
-                    delete_feedback(row["id"])
+                    soft_delete_feedback(row["id"])
                     clear_prediction_cache()
+                    st.toast("In den Papierkorb")
                     st.rerun()
 
     st.divider()
 
     if st.button("Alle Korrekturen und gelerntes Modell zurücksetzen"):
 
-        for row in load_feedback():
+        for row in load_feedback(include_deleted=True):
             (FEEDBACK_IMAGES_DIR / row["image_file"]).unlink(missing_ok=True)
 
         FEEDBACK_CSV.unlink(missing_ok=True)
         MODEL_LEARNED_PATH.unlink(missing_ok=True)
         TRAINING_STATS_PATH.unlink(missing_ok=True)
         EXTRA_LABELS_PATH.unlink(missing_ok=True)
+        LABEL_RENAMES_PATH.unlink(missing_ok=True)
 
         st.cache_resource.clear()
         st.cache_data.clear()
@@ -2030,20 +2770,23 @@ st.html(f"""
 
     <p>
         <span style="color:{accent_bright};">●</span>
-        Gelernte Korrekturen: <b>{len(feedback_rows)}</b>
+        Aktive Korrekturen: <b>{len(feedback_rows)}</b>
     </p>
 
     <p>
         <span style="color:{accent_bright};">●</span>
-        Klassen-Datei: <b>labels.txt</b>
+        Klassen: <b>{len(load_labels())}</b>
     </p>
 
     <p>
         <span style="color:{accent_bright};">●</span>
-        Hintergrund: <b>Flecktarn</b>
+        Eingabegröße: <b>224 × 224 (mittiger Zuschnitt)</b>
     </p>
 
-    <p class="small-note">Eingabegröße: 224 × 224 Pixel</p>
+    <p class="small-note">
+        EXIF-Ausrichtung wird korrigiert, das Seitenverhältnis
+        über Zuschnitt erhalten.
+    </p>
 </div>
 """)
 
