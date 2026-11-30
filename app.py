@@ -1,11 +1,15 @@
-
 import streamlit as st
 import tensorflow as tf
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageEnhance
 from pathlib import Path
 import base64
+import csv
+import io
+import json
+import random
 import uuid
+import zipfile
 
 # ==========================================
 # DRONE VISION AI
@@ -20,13 +24,33 @@ st.set_page_config(
 BASE_DIR = Path(__file__).parent
 
 MODEL_PATH = BASE_DIR / "keras_model.h5"
+MODEL_LEARNED_PATH = BASE_DIR / "keras_model_learned.h5"
 LABELS_PATH = BASE_DIR / "labels.txt"
+EXTRA_LABELS_PATH = BASE_DIR / "labels_extra.txt"
 CAMO_PATH = BASE_DIR / "flecktarn.jpg"
 BANNER_PATH = BASE_DIR / "drone_banner.png"
 
 # Speicherordner für hochgeladene Bilder
 SAVED_IMAGES_DIR = BASE_DIR / "saved_images"
 SAVED_IMAGES_DIR.mkdir(exist_ok=True)
+
+# Speicherordner für Korrekturen (Feedback)
+FEEDBACK_DIR = BASE_DIR / "feedback"
+FEEDBACK_IMAGES_DIR = FEEDBACK_DIR / "images"
+FEEDBACK_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+FEEDBACK_CSV = FEEDBACK_DIR / "feedback.csv"
+TRAINING_STATS_PATH = FEEDBACK_DIR / "training_stats.json"
+
+FEEDBACK_FIELDS = [
+    "id",
+    "timestamp",
+    "image_file",
+    "predicted",
+    "correct",
+    "confidence",
+    "hash",
+    "source",
+]
 
 IMAGE_SIZE = (224, 224)
 
@@ -122,6 +146,32 @@ h1, h2, h3 {{
     margin-top: 4px;
 }}
 
+.badge-learned {{
+    display: inline-block;
+    background: #3c4a2a;
+    border: 1px solid #89965d;
+    color: #dbe6b8;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1.3px;
+    margin-bottom: 8px;
+}}
+
+.badge-confirm {{
+    display: inline-block;
+    background: #2b3a24;
+    border: 1px solid #6f8a4a;
+    color: #cfe0a8;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1.3px;
+    margin-bottom: 8px;
+}}
+
 .small-note {{
     font-size: 12px;
     color: var(--muted);
@@ -184,15 +234,45 @@ else:
 
 
 # ==========================================
-# KI-MODELL LADEN
+# MODELL LADEN (mit Vorrang für gelerntes Modell)
 # ==========================================
 
+def active_model_path() -> Path:
+
+    if MODEL_LEARNED_PATH.exists():
+        return MODEL_LEARNED_PATH
+
+    return MODEL_PATH
+
+
 @st.cache_resource
-def load_model():
+def load_model(path_string):
 
     return tf.keras.models.load_model(
-        MODEL_PATH,
+        path_string,
         compile=False
+    )
+
+
+@st.cache_resource
+def get_embedder(path_string):
+
+    # Netz ohne die letzte Softmax-Schicht -> Merkmalsvektoren
+    model = load_model(path_string)
+
+    layer_index = len(model.layers) - 1
+
+    while layer_index > 0 and not isinstance(
+        model.layers[layer_index],
+        tf.keras.layers.Dense
+    ):
+        layer_index -= 1
+
+    feature_layer = model.layers[max(layer_index - 1, 0)]
+
+    return tf.keras.Model(
+        model.inputs,
+        feature_layer.output
     )
 
 
@@ -200,12 +280,14 @@ def load_model():
 # LABELS LADEN
 # ==========================================
 
-@st.cache_data
-def load_labels():
+def _read_label_file(path: Path):
 
     labels = []
 
-    with open(LABELS_PATH, "r", encoding="utf-8") as file:
+    if not path.exists():
+        return labels
+
+    with open(path, "r", encoding="utf-8") as file:
 
         for line in file:
 
@@ -224,50 +306,449 @@ def load_labels():
     return labels
 
 
+@st.cache_data(show_spinner=False)
+def load_labels():
+
+    labels = _read_label_file(LABELS_PATH)
+
+    for extra in _read_label_file(EXTRA_LABELS_PATH):
+
+        if extra not in labels:
+            labels.append(extra)
+
+    return labels
+
+
+def add_extra_label(label: str):
+
+    known = load_labels()
+
+    if label in known:
+        return
+
+    with open(EXTRA_LABELS_PATH, "a", encoding="utf-8") as file:
+        file.write(label + "\n")
+
+    load_labels.clear()
+
+
 # ==========================================
-# BILDERKENNUNG
+# BILD-HASH (Perceptual Difference Hash)
 # ==========================================
 
-def predict_image(image, model, labels):
+def image_dhash(image: Image.Image, size: int = 8) -> str:
 
-    image = image.convert("RGB").resize(IMAGE_SIZE)
+    small = image.convert("L").resize(
+        (size + 1, size),
+        Image.LANCZOS
+    )
 
-    array = np.asarray(image, dtype=np.float32)
+    pixels = np.asarray(small, dtype=np.int16)
+
+    bits = (pixels[:, 1:] > pixels[:, :-1]).flatten()
+
+    return np.packbits(bits).tobytes().hex()
+
+
+def hash_distance(hash_a: str, hash_b: str) -> int:
+
+    try:
+        bytes_a = bytes.fromhex(hash_a)
+        bytes_b = bytes.fromhex(hash_b)
+    except ValueError:
+        return 999
+
+    return sum(bin(a ^ b).count("1") for a, b in zip(bytes_a, bytes_b))
+
+
+# ==========================================
+# FEEDBACK SPEICHER
+# ==========================================
+
+def load_feedback():
+
+    if not FEEDBACK_CSV.exists():
+        return []
+
+    rows = []
+
+    with open(FEEDBACK_CSV, "r", encoding="utf-8", newline="") as file:
+
+        reader = csv.DictReader(file)
+
+        for row in reader:
+
+            if not row.get("correct"):
+                continue
+
+            if not (FEEDBACK_IMAGES_DIR / row.get("image_file", "")).exists():
+                continue
+
+            rows.append(row)
+
+    return rows
+
+
+def append_feedback(row: dict):
+
+    new_file = not FEEDBACK_CSV.exists()
+
+    with open(FEEDBACK_CSV, "a", encoding="utf-8", newline="") as file:
+
+        writer = csv.DictWriter(file, fieldnames=FEEDBACK_FIELDS)
+
+        if new_file:
+            writer.writeheader()
+
+        writer.writerow(row)
+
+
+def delete_feedback(feedback_id: str):
+
+    rows = load_feedback()
+    keep = []
+
+    for row in rows:
+
+        if row["id"] == feedback_id:
+            (FEEDBACK_IMAGES_DIR / row["image_file"]).unlink(missing_ok=True)
+        else:
+            keep.append(row)
+
+    with open(FEEDBACK_CSV, "w", encoding="utf-8", newline="") as file:
+
+        writer = csv.DictWriter(file, fieldnames=FEEDBACK_FIELDS)
+        writer.writeheader()
+
+        for row in keep:
+            writer.writerow(row)
+
+
+def store_feedback(image, predicted, correct, confidence, source):
+
+    feedback_id = uuid.uuid4().hex[:12]
+
+    filename = f"fb_{feedback_id}.jpg"
+
+    image.convert("RGB").save(
+        FEEDBACK_IMAGES_DIR / filename,
+        quality=92
+    )
+
+    append_feedback({
+        "id": feedback_id,
+        "timestamp": str(int(__import__("time").time())),
+        "image_file": filename,
+        "predicted": predicted,
+        "correct": correct,
+        "confidence": f"{confidence:.2f}",
+        "hash": image_dhash(image),
+        "source": source,
+    })
+
+    return feedback_id
+
+
+# ==========================================
+# VORVERARBEITUNG & VORHERSAGE
+# ==========================================
+
+def preprocess(image: Image.Image):
+
+    resized = image.convert("RGB").resize(IMAGE_SIZE)
+
+    array = np.asarray(resized, dtype=np.float32)
 
     array = (array / 127.5) - 1.0
 
-    array = np.expand_dims(array, axis=0)
+    return np.expand_dims(array, axis=0)
 
-    scores = model.predict(array, verbose=0)[0]
 
-    if len(scores) != len(labels):
+def predict_scores(image, model, labels, base_count):
 
-        raise ValueError(
-            f"Das Modell liefert {len(scores)} Werte, "
-            f"aber labels.txt enthält {len(labels)} Labels."
-        )
+    raw = model.predict(preprocess(image), verbose=0)[0]
+
+    scores = np.zeros(len(labels), dtype=np.float32)
+
+    n = min(len(raw), len(labels))
+    scores[:n] = raw[:n]
+
+    total = float(scores.sum())
+
+    if total > 0:
+        scores = scores / total
 
     return scores
 
 
+def embed_image(image, embedder):
+
+    vector = embedder.predict(preprocess(image), verbose=0)[0]
+
+    vector = np.asarray(vector, dtype=np.float32).flatten()
+
+    norm = float(np.linalg.norm(vector))
+
+    if norm > 0:
+        vector = vector / norm
+
+    return vector
+
+
 # ==========================================
-# BILD SPEICHERN
+# KORREKTUR-ERINNERUNG
 # ==========================================
 
-def save_image(uploaded_file):
+def lookup_correction(image, embedder, feedback, threshold):
 
-    extension = Path(uploaded_file.name).suffix.lower()
+    if not feedback:
+        return None
 
-    if extension not in [".jpg", ".jpeg", ".png", ".webp"]:
-        extension = ".jpg"
+    # Stufe 1: gleiches oder fast gleiches Bild
+    current_hash = image_dhash(image)
 
-    filename = f"image_{uuid.uuid4().hex[:10]}{extension}"
+    best_dupe = None
 
-    save_path = SAVED_IMAGES_DIR / filename
+    for row in feedback:
 
-    save_path.write_bytes(uploaded_file.getvalue())
+        distance = hash_distance(current_hash, row["hash"])
 
-    return filename
+        if distance <= 8:
+
+            if best_dupe is None or distance < best_dupe[0]:
+                best_dupe = (distance, row)
+
+    if best_dupe is not None:
+        return {
+            "type": "dupe",
+            "label": best_dupe[1]["correct"],
+            "similarity": 1.0,
+            "row": best_dupe[1],
+        }
+
+    # Stufe 2: ähnliche Bilder über Merkmalsvektoren
+    query = embed_image(image, embedder)
+
+    scored = []
+
+    for row in feedback[:400]:
+
+        path = FEEDBACK_IMAGES_DIR / row["image_file"]
+
+        try:
+            other = Image.open(path).convert("RGB")
+        except Exception:
+            continue
+
+        similarity = float(np.dot(query, embed_image(other, embedder)))
+
+        scored.append((similarity, row))
+
+    if not scored:
+        return None
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+
+    top = scored[:5]
+
+    best_similarity, best_row = top[0]
+
+    if best_similarity < threshold:
+        return None
+
+    votes = {}
+
+    for similarity, row in top:
+
+        if similarity < threshold - 0.05:
+            continue
+
+        votes[row["correct"]] = votes.get(row["correct"], 0) + similarity
+
+    winner = max(votes, key=votes.get)
+
+    if winner != best_row["correct"]:
+
+        winner_similarity = max(
+            similarity for similarity, row in top if row["correct"] == winner
+        )
+
+    else:
+        winner_similarity = best_similarity
+
+    return {
+        "type": "knn",
+        "label": winner,
+        "similarity": winner_similarity,
+        "row": best_row,
+    }
+
+
+# ==========================================
+# NACHTRAINIEREN
+# ==========================================
+
+def augment(image: Image.Image, count: int = 8):
+
+    variants = [image]
+
+    width, height = image.size
+
+    for _ in range(count):
+
+        variant = image
+
+        if random.random() < 0.5:
+            variant = variant.transpose(Image.FLIP_LEFT_RIGHT)
+
+        if random.random() < 0.6:
+            variant = variant.rotate(
+                random.uniform(-18, 18),
+                resample=Image.BICUBIC,
+                expand=False
+            )
+
+        if random.random() < 0.6:
+            factor = random.uniform(0.78, 0.98)
+            crop_w = int(width * factor)
+            crop_h = int(height * factor)
+            left = random.randint(0, width - crop_w)
+            top = random.randint(0, height - crop_h)
+            variant = variant.crop((left, top, left + crop_w, top + crop_h))
+            variant = variant.resize((width, height), Image.BICUBIC)
+
+        if random.random() < 0.5:
+            variant = ImageEnhance.Brightness(variant).enhance(
+                random.uniform(0.8, 1.2)
+            )
+
+        if random.random() < 0.4:
+            variant = ImageEnhance.Contrast(variant).enhance(
+                random.uniform(0.85, 1.15)
+            )
+
+        variants.append(variant.convert("RGB"))
+
+    return variants
+
+
+def finetune(all_labels, feedback, epochs=14):
+
+    labels = list(all_labels)
+
+    base_model = load_model(str(MODEL_PATH))
+
+    layer_index = len(base_model.layers) - 1
+
+    while layer_index > 0 and not isinstance(
+        base_model.layers[layer_index],
+        tf.keras.layers.Dense
+    ):
+        layer_index -= 1
+
+    feature_output = base_model.layers[max(layer_index - 1, 0)].output
+
+    for layer in base_model.layers:
+        layer.trainable = False
+
+    x = tf.keras.layers.Dense(256, activation="relu")(feature_output)
+    x = tf.keras.layers.Dropout(0.35)(x)
+    output = tf.keras.layers.Dense(
+        len(labels),
+        activation="softmax"
+    )(x)
+
+    model = tf.keras.Model(base_model.inputs, output)
+
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(1e-3),
+        loss="sparse_categorical_crossentropy",
+        metrics=["accuracy"],
+    )
+
+    # Trainingsdaten aufbauen
+    images, targets = [], []
+
+    for row in feedback:
+
+        if row["correct"] not in labels:
+            continue
+
+        target = labels.index(row["correct"])
+
+        try:
+            original = Image.open(
+                FEEDBACK_IMAGES_DIR / row["image_file"]
+            ).convert("RGB")
+        except Exception:
+            continue
+
+        for variant in augment(original):
+
+            images.append(preprocess(variant)[0])
+            targets.append(target)
+
+    if not images:
+        raise ValueError("Keine verwertbaren Korrektur-Bilder gefunden.")
+
+    x_train = np.stack(images).astype(np.float32)
+    y_train = np.array(targets, dtype=np.int32)
+
+    history = model.fit(
+        x_train,
+        y_train,
+        epochs=epochs,
+        batch_size=min(8, max(2, len(x_train))),
+        verbose=0,
+    )
+
+    accuracy = float(history.history["accuracy"][-1])
+
+    # Bei ausreichend Daten die obersten Schichten leicht mitlösen
+    if len(feedback) >= 8:
+
+        unfrozen = 0
+
+        for layer in reversed(base_model.layers):
+
+            if unfrozen >= 12:
+                break
+
+            if layer.__class__.__name__ in ("BatchNormalization",):
+                continue
+
+            layer.trainable = True
+            unfrozen += 1
+
+        model.compile(
+            optimizer=tf.keras.optimizers.Adam(1e-5),
+            loss="sparse_categorical_crossentropy",
+            metrics=["accuracy"],
+        )
+
+        history = model.fit(
+            x_train,
+            y_train,
+            epochs=4,
+            batch_size=min(8, max(2, len(x_train))),
+            verbose=0,
+        )
+
+        accuracy = float(history.history["accuracy"][-1])
+
+    model.save(MODEL_LEARNED_PATH)
+
+    TRAINING_STATS_PATH.write_text(json.dumps({
+        "accuracy": accuracy,
+        "samples": len(feedback),
+        "augmented": len(x_train),
+        "classes": len(labels),
+        "timestamp": int(__import__("time").time()),
+    }))
+
+    st.cache_resource.clear()
+
+    return accuracy, len(x_train)
 
 
 # ==========================================
@@ -309,23 +790,28 @@ with left:
     </p>
     """)
 
-    st.html("""
+    feedback_count = len(load_feedback())
+
+    learned_model_active = MODEL_LEARNED_PATH.exists()
+
+    st.html(f"""
     <div class="panel">
         <div class="panel-title">02 / MODELLSTATUS</div>
 
         <p>
             <span style="color:#b9c78a;">●</span>
-            Modell-Datei: <b>keras_model.h5</b>
+            Modell-Datei:
+            <b>{"keras_model_learned.h5" if learned_model_active else "keras_model.h5"}</b>
+        </p>
+
+        <p>
+            <span style="color:#b9c78a;">●</span>
+            Gelernte Korrekturen: <b>{feedback_count}</b>
         </p>
 
         <p>
             <span style="color:#b9c78a;">●</span>
             Klassen-Datei: <b>labels.txt</b>
-        </p>
-
-        <p>
-            <span style="color:#b9c78a;">●</span>
-            Hintergrund: <b>Flecktarn</b>
         </p>
 
         <p class="small-note">
@@ -358,6 +844,10 @@ with right:
 
         image = Image.open(uploaded_file).convert("RGB")
 
+        image_hash = image_dhash(image)
+
+        state_key = f"fb_{image_hash}"
+
         st.image(
             image,
             caption="Hochgeladenes Bild",
@@ -370,7 +860,16 @@ with right:
             use_container_width=True
         ):
 
-            filename = save_image(uploaded_file)
+            extension = Path(uploaded_file.name).suffix.lower()
+
+            if extension not in [".jpg", ".jpeg", ".png", ".webp"]:
+                extension = ".jpg"
+
+            filename = f"image_{uuid.uuid4().hex[:10]}{extension}"
+
+            (SAVED_IMAGES_DIR / filename).write_bytes(
+                uploaded_file.getvalue()
+            )
 
             st.success(
                 f"Bild erfolgreich gespeichert: {filename}"
@@ -381,21 +880,88 @@ with right:
         # KI-Analyse
         try:
 
-            model = load_model()
+            model = load_model(str(active_model_path()))
 
             labels = load_labels()
 
-            scores = predict_image(
-                image,
-                model,
-                labels
+            base_labels = _read_label_file(LABELS_PATH)
+
+            scores_key = state_key + "_scores"
+
+            if scores_key not in st.session_state:
+
+                st.session_state[scores_key] = predict_scores(
+                    image,
+                    model,
+                    labels,
+                    len(base_labels)
+                ).tolist()
+
+            scores = np.array(
+                st.session_state[scores_key],
+                dtype=np.float32
             )
 
-            best_index = int(np.argmax(scores))
+            if len(scores) != len(labels):
+                scores = predict_scores(
+                    image,
+                    model,
+                    labels,
+                    len(base_labels)
+                )
 
-            best_label = labels[best_index]
+            model_index = int(np.argmax(scores))
+            model_label = labels[model_index]
+            model_confidence = float(scores[model_index]) * 100
 
-            confidence = float(scores[best_index]) * 100
+            embedder = get_embedder(str(active_model_path()))
+
+            feedback_rows = load_feedback()
+
+            threshold = st.session_state.get("learn_threshold", 0.88)
+
+            correction = lookup_correction(
+                image,
+                embedder,
+                feedback_rows,
+                threshold
+            )
+
+            final_label = model_label
+            final_confidence = model_confidence
+            learned_note = None
+
+            if correction is not None:
+
+                if correction["type"] == "dupe":
+                    final_label = correction["label"]
+                    final_confidence = 100.0
+                    learned_note = "dieses Bild wurde bereits korrigiert"
+
+                elif (
+                    correction["label"] != model_label
+                    and correction["similarity"] >= threshold
+                ):
+                    final_label = correction["label"]
+                    final_confidence = correction["similarity"] * 100
+                    learned_note = (
+                        f"ähnliches Bild gelernt "
+                        f"(Ähnlichkeit {correction['similarity'] * 100:.0f}%)"
+                    )
+
+            if learned_note:
+
+                st.html(
+                    '<span class="badge-learned">'
+                    'AUS DEINER KORREKTUR GELERNT</span>'
+                )
+
+            else:
+
+                st.html(
+                    '<span class="badge-confirm">'
+                    'VORHERSAGE DES MODELLS</span>'
+                )
 
             st.html("""
             <div class="metric-label">
@@ -404,12 +970,128 @@ with right:
             """)
 
             st.html(f"""
-            <div class="prediction">{best_label}</div>
+            <div class="prediction">{final_label}</div>
 
             <p class="small-note">
-                Modell-Konfidenz: <b>{confidence:.1f}%</b>
+                Konfidenz: <b>{final_confidence:.1f}%</b>
+                {f"· {learned_note}" if learned_note else ""}
             </p>
             """)
+
+            if learned_note and final_label != model_label:
+
+                st.html(f"""
+                <p class="small-note">
+                    Das Modell selbst sagte:
+                    <b>{model_label}</b> ({model_confidence:.1f}%)
+                </p>
+                """)
+
+            # ----------------------------------
+            # FEEDBACK
+            # ----------------------------------
+
+            st.divider()
+
+            st.markdown("**War diese Vorhersage richtig?**")
+
+            saved_key = state_key + "_saved"
+            wrong_key = state_key + "_wrong"
+
+            if st.session_state.get(saved_key):
+
+                st.success(
+                    f"Danke! Gespeichert als: "
+                    f"{st.session_state[saved_key]}"
+                )
+
+                if st.button("Weiteres Feedback geben"):
+                    st.session_state.pop(saved_key, None)
+                    st.session_state.pop(wrong_key, None)
+                    st.rerun()
+
+            else:
+
+                col_yes, col_no = st.columns(2)
+
+                if col_yes.button(
+                    "✅ War richtig",
+                    use_container_width=True
+                ):
+
+                    store_feedback(
+                        image,
+                        final_label,
+                        final_label,
+                        final_confidence,
+                        "bestaetigt"
+                    )
+
+                    st.session_state[saved_key] = final_label
+                    st.rerun()
+
+                if col_no.button(
+                    "❌ War falsch",
+                    use_container_width=True
+                ):
+
+                    st.session_state[wrong_key] = True
+
+                if st.session_state.get(wrong_key):
+
+                    options = labels + ["➕ Neue Kategorie anlegen"]
+
+                    default_index = (
+                        options.index(final_label)
+                        if final_label in options else 0
+                    )
+
+                    choice = st.selectbox(
+                        "In welche Kategorie gehört das Bild wirklich?",
+                        options=options,
+                        index=default_index
+                    )
+
+                    new_label = ""
+
+                    if choice == "➕ Neue Kategorie anlegen":
+
+                        new_label = st.text_input(
+                            "Name der neuen Kategorie",
+                            placeholder="z. B. Panzer"
+                        )
+
+                    target_label = (
+                        new_label.strip()
+                        if choice == "➕ Neue Kategorie anlegen"
+                        else choice
+                    )
+
+                    if st.button(
+                        "💾 Korrektur speichern und KI beibringen",
+                        use_container_width=True
+                    ):
+
+                        if not target_label:
+
+                            st.warning("Bitte einen Kategorienamen eingeben.")
+
+                        else:
+
+                            add_extra_label(target_label)
+
+                            store_feedback(
+                                image,
+                                final_label,
+                                target_label,
+                                final_confidence,
+                                "korrigiert"
+                            )
+
+                            st.session_state.pop(scores_key, None)
+
+                            st.session_state[saved_key] = target_label
+                            st.rerun()
 
             st.divider()
 
@@ -418,6 +1100,9 @@ with right:
             order = np.argsort(scores)[::-1]
 
             for index in order:
+
+                if scores[index] <= 0.0005:
+                    continue
 
                 percentage = float(scores[index]) * 100
 
@@ -491,16 +1176,195 @@ else:
 
             st.caption(image_path.name)
 
-            with st.expander("Bild ansehen"):
 
-                st.image(
-                    gallery_image,
-                    use_container_width=True
-                )
+# ==========================================
+# 05 / TRAINING MIT KORREKTUREN
+# ==========================================
 
-                st.write(
-                    f"Dateiname: {image_path.name}"
-                )
+st.divider()
+
+st.html("""
+<div class="panel">
+    <div class="panel-title">
+        05 / KI MIT DEINEN KORREKTUREN TRAINIEREN
+    </div>
+
+    <p class="small-note">
+        Jede Korrektur wird sofort gespeichert. Gleiche und ähnliche Bilder
+        werden ab jetzt richtig erkannt. Mit "Modell nachtrainieren" passt
+        sich zusätzlich der Klassifikator dauerhaft an.
+    </p>
+</div>
+""")
+
+feedback_rows = load_feedback()
+
+if not feedback_rows:
+
+    st.info(
+        "Noch keine Korrekturen vorhanden. "
+        "Analysiere ein Bild und klicke auf '❌ War falsch', "
+        "um der KI etwas beizubringen."
+    )
+
+else:
+
+    per_class = {}
+
+    for row in feedback_rows:
+        per_class[row["correct"]] = per_class.get(row["correct"], 0) + 1
+
+    metric_a, metric_b, metric_c = st.columns(3)
+
+    metric_a.metric("Korrekturen gesamt", len(feedback_rows))
+    metric_b.metric("Kategorien betroffen", len(per_class))
+    metric_c.metric(
+        "Gelerntes Modell",
+        "aktiv" if MODEL_LEARNED_PATH.exists() else "inaktiv"
+    )
+
+    with st.expander("Verteilung der Korrekturen"):
+
+        for label, count in sorted(
+            per_class.items(),
+            key=lambda item: item[1],
+            reverse=True
+        ):
+            st.write(f"{label} — {count}")
+
+    st.session_state["learn_threshold"] = st.slider(
+        "Empfindlichkeit der Erinnerung",
+        min_value=0.70,
+        max_value=0.99,
+        value=st.session_state.get("learn_threshold", 0.88),
+        step=0.01,
+        help=(
+            "Niedrig = mehr ähnliche Bilder werden übernommen, "
+            "höher = nur sehr ähnliche Bilder."
+        )
+    )
+
+    train_col, export_col = st.columns(2)
+
+    with train_col:
+
+        if st.button(
+            "🧠 Modell mit Korrekturen nachtrainieren",
+            use_container_width=True
+        ):
+
+            with st.spinner("Modell wird trainiert ..."):
+
+                try:
+
+                    accuracy, sample_count = finetune(
+                        load_labels(),
+                        feedback_rows
+                    )
+
+                    st.session_state.pop("fb", None)
+
+                    st.success(
+                        f"Training abgeschlossen. "
+                        f"Trainings-Genauigkeit: {accuracy * 100:.1f}% "
+                        f"auf {sample_count} angereicherten Bildern."
+                    )
+
+                    st.cache_data.clear()
+                    st.rerun()
+
+                except Exception as error:
+
+                    st.error(f"Training fehlgeschlagen: {error}")
+
+    with export_col:
+
+        buffer = io.BytesIO()
+
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+
+            if FEEDBACK_CSV.exists():
+                archive.write(FEEDBACK_CSV, "feedback.csv")
+
+            for row in feedback_rows:
+
+                path = FEEDBACK_IMAGES_DIR / row["image_file"]
+
+                if path.exists():
+                    archive.write(path, f"images/{row['image_file']}")
+
+            if MODEL_LEARNED_PATH.exists():
+                archive.write(MODEL_LEARNED_PATH, "keras_model_learned.h5")
+
+        st.download_button(
+            "📦 Korrekturen + Modell als ZIP sichern",
+            data=buffer.getvalue(),
+            file_name="drone_vision_feedback.zip",
+            mime="application/zip",
+            use_container_width=True
+        )
+
+    if TRAINING_STATS_PATH.exists():
+
+        stats = json.loads(TRAINING_STATS_PATH.read_text())
+
+        st.html(f"""
+        <p class="small-note">
+            Letztes Training: {stats.get("samples", 0)} Korrekturen ·
+            Trainings-Genauigkeit {stats.get("accuracy", 0) * 100:.1f}% ·
+            {stats.get("classes", 0)} Klassen
+        </p>
+        """)
+
+    with st.expander("Korrekturen ansehen und löschen"):
+
+        for row in reversed(feedback_rows[-60:]):
+
+            row_col, info_col, del_col = st.columns([1, 3, 1])
+
+            with row_col:
+
+                path = FEEDBACK_IMAGES_DIR / row["image_file"]
+
+                if path.exists():
+                    st.image(str(path), use_container_width=True)
+
+            with info_col:
+
+                st.write(f"**{row['correct']}**")
+
+                st.html(f"""
+                <p class="small-note">
+                    vorher: {row["predicted"]} ·
+                    {row["source"]}
+                </p>
+                """)
+
+            with del_col:
+
+                if st.button("🗑️", key=f"del_{row['id']}"):
+
+                    delete_feedback(row["id"])
+
+                    st.session_state.pop("fb", None)
+                    st.rerun()
+
+    st.divider()
+
+    if st.button("Alle Korrekturen und gelerntes Modell zurücksetzen"):
+
+        for row in load_feedback():
+            (FEEDBACK_IMAGES_DIR / row["image_file"]).unlink(missing_ok=True)
+
+        FEEDBACK_CSV.unlink(missing_ok=True)
+        MODEL_LEARNED_PATH.unlink(missing_ok=True)
+        TRAINING_STATS_PATH.unlink(missing_ok=True)
+        EXTRA_LABELS_PATH.unlink(missing_ok=True)
+
+        st.cache_resource.clear()
+        st.cache_data.clear()
+
+        st.rerun()
 
 
 # ==========================================
